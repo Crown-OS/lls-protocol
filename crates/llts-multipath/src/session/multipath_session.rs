@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::MultipathError;
 use crate::control::{ControlMessage, Delivery};
 use crate::crypto::{Role, SessionSecret, SessionTag};
 use crate::lane::OutgoingFrame;
+use crate::medium::Delivery as LaneDelivery;
 use crate::medium::LaneIdAllocator;
 use crate::object::ObjectId;
 use crate::route::{LaneView, Route, Router, TrafficClass};
@@ -12,7 +13,7 @@ use crate::session::lane_slot::{LaneReport, LaneSlot};
 use crate::session::outgoing::OutgoingObject;
 use crate::session::{Output, SessionConfig, Tuning};
 use crate::util::rate::bytes_in;
-use crate::wire::{FrameKind, LaneId};
+use crate::wire::{FrameHeader, FrameKind, LaneId};
 
 /// The multipath session with one peer.
 ///
@@ -35,9 +36,14 @@ pub struct MultipathSession {
     pub(super) tuning: Tuning,
     pub(super) allocator: LaneIdAllocator,
     pub(super) lanes: BTreeMap<LaneId, LaneSlot>,
+    /// Lanes that were detached. Their keys have used nonces, so they are never attached again.
+    pub(super) retired: BTreeSet<LaneId>,
     pub(super) router: Router,
     pub(super) outgoing: BTreeMap<ObjectId, OutgoingObject>,
     pub(super) incoming: BTreeMap<ObjectId, IncomingObject>,
+    /// The last message sent for each recently finished incoming object, replayed when the
+    /// peer shows it did not hear it.
+    pub(super) finished_incoming: BTreeMap<ObjectId, ControlMessage>,
     pub(super) next_object: u32,
     pub(super) pending_acks: BTreeMap<ObjectId, Vec<Delivery>>,
     pub(super) ack_due_micros: Option<u64>,
@@ -72,10 +78,15 @@ impl MultipathSession {
             tuning: config.tuning,
             allocator,
             lanes: BTreeMap::new(),
+            retired: BTreeSet::new(),
             router: Router::default(),
             outgoing: BTreeMap::new(),
             incoming: BTreeMap::new(),
-            next_object: 1,
+            finished_incoming: BTreeMap::new(),
+            next_object: match config.role {
+                Role::Initiator => 1,
+                Role::Responder => 2,
+            },
             pending_acks: BTreeMap::new(),
             ack_due_micros: None,
             next_probe_micros: 0,
@@ -105,11 +116,14 @@ impl MultipathSession {
         packet: &[u8],
         now_micros: u64,
     ) -> Result<Route, MultipathError> {
+        if class == TrafficClass::Bulk {
+            return Err(MultipathError::BulkNeedsObject);
+        }
         let frame = OutgoingFrame::new(FrameKind::Packet, class, packet);
         let views = self.lane_views(class);
         let route = self
             .router
-            .route(class, frame.len(), &views, now_micros)
+            .route(class, frame.sealed_len(), &views, now_micros)
             .ok_or(MultipathError::NoLane)?;
         match route {
             Route::One(lane) => self.enqueue(lane, frame),
@@ -123,7 +137,8 @@ impl MultipathSession {
 
     /// Authenticates, decrypts and acts on one whole frame read from `lane`.
     ///
-    /// An error means the lane can no longer be trusted to stay in step: close it.
+    /// An error means the lane can no longer be trusted to stay in step: close it. A datagram
+    /// lane drops a frame that fails to open, as a network drops a packet, and returns `Ok`.
     pub fn receive_frame(
         &mut self,
         lane: LaneId,
@@ -137,13 +152,35 @@ impl MultipathSession {
             .ok_or(MultipathError::UnknownLane(lane))?;
         slot.frames_received = slot.frames_received.saturating_add(1);
         slot.bytes_received = slot.bytes_received.saturating_add(frame.len() as u64);
-        if !slot.authenticated {
+        let is_datagram = slot.profile.delivery == LaneDelivery::Datagram;
+        let is_hello = FrameHeader::parse(frame)?.kind() == FrameKind::Hello;
+        if is_hello && is_datagram {
+            if !slot.authenticated && slot.opener.open_hello(frame, &tag).is_ok() {
+                slot.authenticated = true;
+                self.outputs.push_back(Output::LaneAuthenticated(lane));
+            }
+            return Ok(());
+        }
+        if !slot.authenticated && is_hello {
             slot.opener.open_hello(frame, &tag)?;
             slot.authenticated = true;
             self.outputs.push_back(Output::LaneAuthenticated(lane));
             return Ok(());
         }
-        let (header, body) = slot.opener.open(frame)?;
+        // A hello on a datagram lane can be lost, so there any frame that opens under the lane
+        // key proves the peer holds it. An ordered lane delivers the hello first or not at all.
+        if !slot.authenticated && slot.profile.delivery == LaneDelivery::Ordered {
+            return Err(MultipathError::HelloRequired(lane));
+        }
+        let (header, body) = match slot.opener.open(frame) {
+            Ok(opened) => opened,
+            Err(_) if is_datagram => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !slot.authenticated {
+            slot.authenticated = true;
+            self.outputs.push_back(Output::LaneAuthenticated(lane));
+        }
         slot.suspect = false;
         match header.kind() {
             FrameKind::Packet => self.outputs.push_back(Output::Packet {
@@ -174,8 +211,13 @@ impl MultipathSession {
             .values()
             .filter_map(|object| object.scheduler.next_deadline());
         let probe = self.is_probing().then_some(self.next_probe_micros);
+        let resends = self
+            .outgoing
+            .values()
+            .filter_map(|object| object.next_resend_micros);
         pings
             .chain(stalls)
+            .chain(resends)
             .chain(self.ack_due_micros)
             .chain(probe)
             .min()
@@ -187,6 +229,7 @@ impl MultipathSession {
         }
         self.service_pings(now_micros)?;
         self.service_stalls(now_micros);
+        self.service_resends(now_micros)?;
         if self.is_probing() && self.next_probe_micros <= now_micros {
             self.next_probe_micros = now_micros.saturating_add(Self::PROBE_TICK_MICROS);
             self.service_probes(now_micros);

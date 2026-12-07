@@ -152,7 +152,7 @@ impl LaneProfile {
     pub const fn carries_bulk(&self) -> bool {
         self.flags.contains(LaneFlags::BULK_CAPABLE)
             && !self.flags.contains(LaneFlags::METERED)
-            && matches!(self.delivery, Delivery::Ordered)
+            && self.is_ordered()
     }
 
     pub const fn carries_control(&self) -> bool {

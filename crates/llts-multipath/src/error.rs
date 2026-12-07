@@ -37,11 +37,23 @@ pub enum MultipathError {
     #[error("lane {0:?} has used every nonce its key allows")]
     NonceSpaceExhausted(LaneId),
 
+    #[error("this session has used every object identifier")]
+    ObjectIdsExhausted,
+
+    #[error("the peer used object identifier {0:?}, which this end allocates")]
+    ForeignObjectId(ObjectId),
+
+    #[error("bulk data travels as objects; offer it with offer_object")]
+    BulkNeedsObject,
+
     #[error("this session has used every lane identifier")]
     LaneIdsExhausted,
 
     #[error("lane identifier {0:?} was already issued in this session")]
     LaneAlreadyIssued(LaneId),
+
+    #[error("lane {0:?} was detached; its key has used nonces, so it never comes back")]
+    LaneRetired(LaneId),
 
     #[error("lane {0:?} is not attached to this session")]
     UnknownLane(LaneId),

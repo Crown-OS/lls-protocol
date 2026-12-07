@@ -20,6 +20,9 @@ pub struct ChunkLayout {
 
 impl ChunkLayout {
     pub const MIN_CHUNK_LEN: u32 = 64 * 1024;
+    /// The most chunks one object may have: 4 TiB at the largest chunk length. A receiver keeps
+    /// a digest per chunk, so without a cap a peer could name a length that exhausts memory.
+    pub const MAX_CHUNKS: u32 = 1 << 22;
     pub const MAX_CHUNK_LEN: u32 = 1024 * 1024;
     const TARGET_CHUNKS: u64 = 64;
 
@@ -45,7 +48,10 @@ impl ChunkLayout {
             return Err(MultipathError::UnalignedSubtree(u64::from(chunk_len)));
         }
         let count = total_len.div_ceil(u64::from(chunk_len));
-        let count = u32::try_from(count).map_err(|_| MultipathError::ObjectTooLarge(total_len))?;
+        let count = u32::try_from(count)
+            .ok()
+            .filter(|count| *count <= Self::MAX_CHUNKS)
+            .ok_or(MultipathError::ObjectTooLarge(total_len))?;
         Ok(Self {
             total_len,
             chunk_len,

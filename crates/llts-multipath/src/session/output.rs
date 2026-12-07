@@ -55,7 +55,8 @@ pub enum Output {
         offset: u64,
         len: u32,
     },
-    /// A chunk arrived and verified: write it at `offset`.
+    /// A chunk arrived and matched its digest: write it at `offset`, then report the write
+    /// with `chunk_stored`. The sender gets no acknowledgement for it before that.
     StoreChunk {
         object: ObjectId,
         index: u32,

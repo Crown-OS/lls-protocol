@@ -31,7 +31,10 @@ impl MultipathSession {
         }
         let layout = ChunkLayout::for_len(total_len)?;
         let object = ObjectId::new(self.next_object);
-        self.next_object = self.next_object.wrapping_add(1);
+        self.next_object = self
+            .next_object
+            .checked_add(2)
+            .ok_or(MultipathError::ObjectIdsExhausted)?;
         let offer = ObjectOffer {
             object,
             total_len,
@@ -39,9 +42,9 @@ impl MultipathSession {
             root,
             metadata,
         };
-        self.send_control(&ControlMessage::ObjectOffer(offer), now_micros)?;
+        self.send_control(&ControlMessage::ObjectOffer(offer.clone()), now_micros)?;
         self.outgoing
-            .insert(object, OutgoingObject::new(layout, now_micros));
+            .insert(object, OutgoingObject::new(offer, layout, now_micros));
         Ok(object)
     }
 
@@ -73,10 +76,10 @@ impl MultipathSession {
         self.incoming
             .remove(&object)
             .ok_or(MultipathError::UnknownObject(object))?;
-        self.send_control(
-            &ControlMessage::ObjectDecline { object, reason },
-            now_micros,
-        )
+        let decline = ControlMessage::ObjectDecline { object, reason };
+        self.send_control(&decline, now_micros)?;
+        self.remember_finished(object, decline);
+        Ok(())
     }
 
     /// Gives up on an object in either direction. Outgoing and incoming objects are numbered
@@ -95,7 +98,12 @@ impl MultipathSession {
         if !known {
             return Err(MultipathError::UnknownObject(object));
         }
-        self.send_control(&ControlMessage::ObjectCancel { object, reason }, now_micros)
+        let cancel = ControlMessage::ObjectCancel { object, reason };
+        self.send_control(&cancel, now_micros)?;
+        if direction == ObjectDirection::Incoming {
+            self.remember_finished(object, cancel);
+        }
+        Ok(())
     }
 
     /// Hands over bytes asked for by [`Output::LoadChunk`].
@@ -112,8 +120,10 @@ impl MultipathSession {
             .ok_or(MultipathError::UnknownObject(object))?;
         let digest = chunk_digest(&outgoing.layout, index, &bytes)?;
         outgoing.loading.remove(&index);
-        if let Some(slot) = outgoing.digests.get_mut(index as usize) {
-            *slot = Some(digest);
+        if let Some(slot) = outgoing.digests.get_mut(index as usize)
+            && slot.replace(digest).is_none()
+        {
+            outgoing.missing_digests = outgoing.missing_digests.saturating_sub(1);
         }
         if !outgoing.scheduler.bitmap().contains(index) {
             outgoing.loaded.insert(index, Arc::from(bytes));
@@ -261,20 +271,42 @@ impl MultipathSession {
         now_micros: u64,
     ) -> Result<(), MultipathError> {
         let (header, payload) = SliceHeader::parse(body)?;
+        let first_slice = header.digest.is_some();
         let Some(incoming) = self.incoming.get_mut(&header.object) else {
+            if first_slice {
+                self.replay_finished(header.object, now_micros)?;
+            }
             return Ok(());
         };
         if !incoming.accepted {
             return Ok(());
         }
         incoming.layout.check_index(header.chunk)?;
+        if incoming.storing.contains_key(&header.chunk) {
+            incoming.drop_copies_of(header.chunk);
+            return Ok(());
+        }
         if incoming.bitmap.contains(header.chunk) {
             incoming.drop_copies_of(header.chunk);
+            if first_slice {
+                // The sender still thinks this chunk is missing: the first ack went down with
+                // a lane. Acknowledge it again.
+                let delivery = Delivery {
+                    chunk: header.chunk,
+                    lane,
+                };
+                return self.queue_ack(header.object, delivery, now_micros);
+            }
             return Ok(());
         }
         let expected = incoming.layout.len_at(header.chunk).unwrap_or_default() as usize;
         let key = (header.chunk, lane);
         if let Some(digest) = header.digest {
+            // An ordered lane sends one chunk at a time, so a new chunk on a lane ends any copy
+            // it left unfinished. This keeps one partial copy for each lane at most.
+            incoming
+                .partial
+                .retain(|(_, copy_lane), _| *copy_lane != lane);
             incoming.partial.insert(
                 key,
                 PartialChunk {
@@ -299,42 +331,55 @@ impl MultipathSession {
         let Some(copy) = incoming.partial.remove(&key) else {
             return Ok(());
         };
-        incoming.drop_copies_of(header.chunk);
         let digest = chunk_digest(&incoming.layout, header.chunk, &copy.bytes)?;
         if digest != copy.digest {
             return Ok(());
         }
-        incoming.bitmap.insert(header.chunk);
-        if let Some(slot) = incoming.digests.get_mut(header.chunk as usize) {
-            *slot = digest;
-        }
-        incoming.delivered_bytes = incoming.delivered_bytes.saturating_add(expected as u64);
+        incoming.drop_copies_of(header.chunk);
+        incoming.storing.insert(header.chunk, (digest, lane));
         let offset = incoming
             .layout
             .byte_offset(header.chunk)
             .unwrap_or_default();
-        let progress = Output::ObjectProgress {
-            object: header.object,
-            direction: ObjectDirection::Incoming,
-            delivered_bytes: incoming.delivered_bytes,
-            total_bytes: incoming.layout.total_len(),
-        };
         self.outputs.push_back(Output::StoreChunk {
             object: header.object,
             index: header.chunk,
             offset,
             bytes: copy.bytes,
         });
-        self.outputs.push_back(progress);
-        self.queue_ack(
-            header.object,
-            Delivery {
-                chunk: header.chunk,
-                lane,
-            },
-            now_micros,
-        )?;
-        self.try_finish_incoming(header.object, now_micros)
+        Ok(())
+    }
+
+    /// Reports that the bytes of an [`Output::StoreChunk`] are written. Only then does the
+    /// chunk count as held: the sender gets its acknowledgement, the resume state includes it
+    /// and the verdict can use it. If the write fails, cancel the object with
+    /// [`EndReason::StorageFailed`].
+    pub fn chunk_stored(
+        &mut self,
+        object: ObjectId,
+        index: u32,
+        now_micros: u64,
+    ) -> Result<(), MultipathError> {
+        let Some(incoming) = self.incoming.get_mut(&object) else {
+            return Ok(());
+        };
+        let Some((digest, lane)) = incoming.storing.remove(&index) else {
+            return Ok(());
+        };
+        incoming.bitmap.insert(index);
+        if let Some(slot) = incoming.digests.get_mut(index as usize) {
+            *slot = digest;
+        }
+        let len = incoming.layout.len_at(index).unwrap_or_default();
+        incoming.delivered_bytes = incoming.delivered_bytes.saturating_add(u64::from(len));
+        self.outputs.push_back(Output::ObjectProgress {
+            object,
+            direction: ObjectDirection::Incoming,
+            delivered_bytes: incoming.delivered_bytes,
+            total_bytes: incoming.layout.total_len(),
+        });
+        self.queue_ack(object, Delivery { chunk: index, lane }, now_micros)?;
+        self.try_finish_incoming(object, now_micros)
     }
 
     fn queue_ack(
@@ -382,6 +427,10 @@ impl MultipathSession {
             .outgoing
             .get_mut(&object)
             .ok_or(MultipathError::UnknownObject(object))?;
+        if outgoing.state == OutgoingState::Sending {
+            return Ok(());
+        }
+        outgoing.next_resend_micros = None;
         if let Some(held) = held {
             let bitmap = crate::object::ChunkBitmap::from_bytes(held, outgoing.layout.count())?;
             outgoing.scheduler = crate::schedule::ChunkScheduler::resuming(outgoing.layout, bitmap);
@@ -421,6 +470,10 @@ impl MultipathSession {
                 .on_delivered(delivery.chunk, delivery.lane, now_micros);
             outgoing.loaded.remove(&delivery.chunk);
         }
+        if outgoing.scheduler.is_complete() && outgoing.next_resend_micros.is_none() {
+            outgoing.next_resend_micros =
+                Some(now_micros.saturating_add(OutgoingObject::RESEND_MICROS));
+        }
         let measured: Vec<(LaneId, u32)> = outgoing
             .scheduler
             .lane_stats()
@@ -450,13 +503,17 @@ impl MultipathSession {
         now_micros: u64,
     ) -> Result<(), MultipathError> {
         if let Some(incoming) = self.incoming.get_mut(&object) {
-            incoming.sender_root = Some(root);
+            incoming.sender_root.get_or_insert(root);
         }
         self.try_finish_incoming(object, now_micros)
     }
 
     pub(super) fn on_done(&mut self, object: ObjectId, verified: bool) {
-        if self.outgoing.remove(&object).is_some() {
+        let sending = self
+            .outgoing
+            .get(&object)
+            .is_some_and(|outgoing| outgoing.state == OutgoingState::Sending);
+        if sending && self.outgoing.remove(&object).is_some() {
             let outcome = if verified {
                 ObjectOutcome::Verified
             } else {
@@ -507,13 +564,42 @@ impl MultipathSession {
         };
         self.incoming.remove(&object);
         self.flush_acks(now_micros)?;
-        self.send_control(&ControlMessage::ObjectDone { object, verified }, now_micros)?;
+        let done = ControlMessage::ObjectDone { object, verified };
+        self.send_control(&done, now_micros)?;
+        self.remember_finished(object, done);
         let outcome = if verified {
             ObjectOutcome::Verified
         } else {
             ObjectOutcome::Corrupt
         };
         self.finish(object, ObjectDirection::Incoming, outcome);
+        Ok(())
+    }
+
+    /// Sends again an offer the peer has not answered, and a root the peer has not answered
+    /// with a verdict.
+    pub(super) fn service_resends(&mut self, now_micros: u64) -> Result<(), MultipathError> {
+        let mut due = Vec::new();
+        for (id, object) in &mut self.outgoing {
+            if object.next_resend_micros.is_none_or(|at| at > now_micros) {
+                continue;
+            }
+            object.next_resend_micros =
+                Some(now_micros.saturating_add(OutgoingObject::RESEND_MICROS));
+            match object.state {
+                OutgoingState::Offered => {
+                    due.push(ControlMessage::ObjectOffer(object.offer.clone()));
+                }
+                OutgoingState::Sending => {
+                    if let Some(root) = object.root().filter(|_| object.root_sent) {
+                        due.push(ControlMessage::ObjectRoot { object: *id, root });
+                    }
+                }
+            }
+        }
+        for message in &due {
+            self.send_control(message, now_micros)?;
+        }
         Ok(())
     }
 

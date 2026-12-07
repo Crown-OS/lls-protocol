@@ -50,6 +50,7 @@ impl LaneSealer {
         class: TrafficClass,
         frame: &mut Vec<u8>,
     ) -> Result<(), MultipathError> {
+        let next_counter = self.next_counter()?;
         let body_len = frame.len().saturating_sub(FrameHeader::LEN);
         let header = FrameHeader::new(kind, self.lane, class, self.sequence(), body_len)?;
         let (header_slot, body) =
@@ -65,11 +66,13 @@ impl LaneSealer {
             .encrypt_inout_detached(&lane_nonce(self.counter), header_slot, InOutBuf::from(body))
             .map_err(|_| MultipathError::NotAuthentic)?;
         frame.extend_from_slice(&tag);
-        self.advance()
+        self.counter = next_counter;
+        Ok(())
     }
 
     /// The first frame on a lane: the session tag in the clear, authenticated under the lane key.
     pub fn seal_hello(&mut self, tag: &SessionTag) -> Result<Vec<u8>, MultipathError> {
+        let next_counter = self.next_counter()?;
         let header = FrameHeader::new(
             FrameKind::Hello,
             self.lane,
@@ -90,7 +93,7 @@ impl LaneSealer {
             .map_err(|_| MultipathError::NotAuthentic)?;
         frame.extend_from_slice(&aead_tag);
         debug_assert_eq!(frame.len(), FrameHeader::LEN + tag.len() + TAG_LEN);
-        self.advance()?;
+        self.counter = next_counter;
         Ok(frame)
     }
 
@@ -102,12 +105,9 @@ impl LaneSealer {
         self.counter as u32
     }
 
-    const fn advance(&mut self) -> Result<(), MultipathError> {
+    const fn next_counter(&self) -> Result<u64, MultipathError> {
         match self.counter.checked_add(1) {
-            Some(next) => {
-                self.counter = next;
-                Ok(())
-            }
+            Some(next) => Ok(next),
             None => Err(MultipathError::NonceSpaceExhausted(self.lane)),
         }
     }

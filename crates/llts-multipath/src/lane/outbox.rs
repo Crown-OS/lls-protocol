@@ -26,6 +26,11 @@ impl OutgoingFrame {
         self.frame.len()
     }
 
+    /// The length on the wire, once sealing appends the tag.
+    pub const fn sealed_len(&self) -> usize {
+        self.frame.len().saturating_add(crate::wire::TAG_LEN)
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.frame.len() <= FrameHeader::LEN
     }
@@ -112,6 +117,17 @@ impl Outbox {
             return Some(Turn::Frame(frame));
         }
         self.pop(TrafficClass::Data).map(Turn::Frame)
+    }
+
+    /// Removes and returns every frame of `class`, oldest first.
+    pub fn take_class(&mut self, class: TrafficClass) -> Vec<OutgoingFrame> {
+        self.queues
+            .get_mut(class.index())
+            .map(|queue| {
+                queue.bytes = 0;
+                queue.frames.drain(..).collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn queued_bytes(&self, class: TrafficClass) -> usize {

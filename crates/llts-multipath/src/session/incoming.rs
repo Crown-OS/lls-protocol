@@ -24,6 +24,9 @@ pub(super) struct IncomingObject {
     /// The digest this end computed for each verified chunk, zero for the others.
     pub(super) digests: Vec<[u8; 32]>,
     pub(super) partial: BTreeMap<(u32, LaneId), PartialChunk>,
+    /// Verified chunks handed to storage and not yet reported written, with their digest and
+    /// the lane that brought them.
+    pub(super) storing: BTreeMap<u32, ([u8; 32], LaneId)>,
     pub(super) sender_root: Option<[u8; 32]>,
     pub(super) delivered_bytes: u64,
 }
@@ -37,6 +40,7 @@ impl IncomingObject {
             bitmap: ChunkBitmap::new(layout.count()),
             digests: vec![[0; 32]; layout.count() as usize],
             partial: BTreeMap::new(),
+            storing: BTreeMap::new(),
             sender_root: None,
             delivered_bytes: 0,
         }
@@ -71,7 +75,7 @@ impl IncomingObject {
 
     /// Whether the folded root matches every root this end was told, once there is one.
     pub(super) fn verdict(&self) -> Option<bool> {
-        if !self.bitmap.is_complete() {
+        if !self.accepted || !self.bitmap.is_complete() {
             return None;
         }
         let expected = self.sender_root.or(self.offer.root)?;

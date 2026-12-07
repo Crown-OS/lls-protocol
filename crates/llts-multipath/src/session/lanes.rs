@@ -6,7 +6,7 @@ use crate::medium::{LaneProfile, Medium};
 use crate::route::TrafficClass;
 use crate::session::MultipathSession;
 use crate::session::lane_slot::{LaneSlot, PendingPing};
-use crate::wire::{FrameKind, LaneId};
+use crate::wire::{FrameHeader, FrameKind, LaneId};
 
 impl MultipathSession {
     /// The longest a ping may go unanswered before its lane is suspect.
@@ -61,6 +61,9 @@ impl MultipathSession {
         profile: LaneProfile,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
+        if self.retired.contains(&lane) {
+            return Err(MultipathError::LaneRetired(lane));
+        }
         if !self.allocator.was_issued(lane) {
             return Err(MultipathError::UnknownLane(lane));
         }
@@ -110,7 +113,10 @@ impl MultipathSession {
     /// Losing every lane suspends objects rather than failing them: their bitmaps are intact,
     /// and the next lane attached carries on from there.
     pub fn detach_lane(&mut self, lane: LaneId) {
-        self.lanes.remove(&lane);
+        let Some(mut slot) = self.lanes.remove(&lane) else {
+            return;
+        };
+        self.retired.insert(lane);
         for object in self.outgoing.values_mut() {
             object.scheduler.remove_lane(lane);
         }
@@ -119,7 +125,22 @@ impl MultipathSession {
                 .partial
                 .retain(|(_, copy_lane), _| *copy_lane != lane);
         }
+        for frame in slot.outbox.take_class(TrafficClass::Control) {
+            self.reroute_control(&frame);
+        }
         self.wake_bulk_lanes();
+    }
+
+    /// Sends again, on another lane, a control frame that a dead lane did not write. Pings and
+    /// pongs measure the lane they were queued on, so they go with it.
+    fn reroute_control(&mut self, frame: &OutgoingFrame) {
+        let body = frame.frame.get(FrameHeader::LEN..).unwrap_or_default();
+        match ControlMessage::parse(body) {
+            Ok(ControlMessage::Ping { .. } | ControlMessage::Pong { .. }) | Err(_) => {}
+            Ok(message) => {
+                let _ = self.send_control(&message, 0);
+            }
+        }
     }
 
     /// The next whole frame to write on `lane`, sealed, or `None` when it has nothing to send.

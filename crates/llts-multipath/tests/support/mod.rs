@@ -178,6 +178,15 @@ impl Rig {
         object
     }
 
+    pub(crate) fn offer_from_responder(&mut self, bytes: Vec<u8>) -> ObjectId {
+        let object = self
+            .b
+            .offer_object(bytes.len() as u64, b"test object".to_vec(), None, self.now)
+            .unwrap();
+        self.side_b.sent_objects.insert(object, bytes);
+        object
+    }
+
     pub(crate) fn bytes_sent_on(&self, lane: LaneId) -> u64 {
         self.lanes.get(&lane).map_or(0, |sim| sim.forward.bytes)
     }
@@ -289,13 +298,14 @@ fn drain_outputs(
             }
             Output::StoreChunk {
                 object,
+                index,
                 offset,
                 bytes,
-                ..
             } => {
                 let target = side.received.get_mut(&object).unwrap();
                 let start = offset as usize;
                 target[start..start + bytes.len()].copy_from_slice(&bytes);
+                session.chunk_stored(object, index, now).unwrap();
             }
             Output::ObjectFinished {
                 object,
