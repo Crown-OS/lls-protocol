@@ -21,6 +21,7 @@ Only the first is a CI gate; the other two need a photodiode rig.
 | `llts-core` | Sans-I/O protocol engine: packetise, repair, congestion control, playout. |
 | `llts-media` | Capture, encode, decode and present, with per-vendor Linux backends. |
 | `llts-transport` | UDP, QUIC and USB drivers, plus the Noise handshake. |
+| `llts-multipath` | Sans-I/O multi-medium lanes (USB, Wi-Fi, Bluetooth) for packets and bulk objects. See [docs/multipath.md](docs/multipath.md). |
 | `llts-android` | JNI bridge for the Android app. |
 | `llts-signaling` | Device discovery and the control-action vocabulary. |
 | `llts-node` | Sans-I/O orchestrator: paired peers, pairing, autoconnect, state sync, feature negotiation. |
