@@ -662,6 +662,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "llts-multipath"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "blake3",
+ "chacha20poly1305 0.11.0",
+ "llts-wire",
+ "postcard",
+ "serde",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "llts-node"
 version = "0.1.0"
 dependencies = [

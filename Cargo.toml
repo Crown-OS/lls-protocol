@@ -6,6 +6,7 @@ members = [
     "crates/llts-node",
     "crates/llts-android",
     "crates/llts-bench",
+    "crates/llts-multipath",
     "crates/llts-transport",
     "crates/llts-wire",
 ]
