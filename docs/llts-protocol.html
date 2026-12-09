@@ -1,0 +1,1517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="LLTS v1 protocol reference for CrownOS Continuity, from discovery and pairing to UDP framing, media, input, and application messages.">
+<title>LLTS v1 — Protocol reference</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:dark;--bg:#0c151b;--surface:#111e26;--panel:#162630;--line:#2a424e;--text:#eaf3f4;--muted:#aac0c8;--mint:#88e7c6;--blue:#a9c8ff;--gold:#f0c57d;--violet:#dbc2ff;--radius:14px}
+*{box-sizing:border-box}html{scroll-padding-top:1rem}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.58 system-ui,sans-serif}a{color:var(--mint);text-underline-offset:.2em}a:hover{color:#fff}a:focus-visible,summary:focus-visible,input:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+h1,h2,h3,p,figure{margin:0}h1,h2,h3{line-height:1.13;letter-spacing:-.035em}h1{font-size:clamp(3.2rem,8vw,7.5rem);font-weight:750}h2{font-size:clamp(1.8rem,4vw,2.7rem);margin-bottom:1rem}h3{font-size:1.25rem;margin:1.55rem 0 .65rem}p+p{margin-top:.75rem}code,pre,.mono,.offset{font-family:ui-monospace,"Cascadia Code","Liberation Mono",monospace}code{font-size:.92em;color:var(--blue);overflow-wrap:anywhere}pre{background:#0c171e;border:1px solid var(--line);border-radius:9px;padding:.8rem 1rem;overflow:auto;font-size:.85rem;line-height:1.55;color:var(--blue);margin:.5rem 0}ul,ol{padding-left:1.25rem}li+li{margin-top:.25rem}
+.wrap{width:min(1400px,calc(100% - 3rem));margin-inline:auto}.hero{background:radial-gradient(ellipse at 84% 5%,#183d3e 0,transparent 53%),var(--surface);border-bottom:1px solid var(--line);padding:2rem 0 2.8rem}.brand{font-size:.78rem;letter-spacing:.15em;text-transform:uppercase;color:var(--mint);margin-bottom:1.35rem}.hero h1 span{display:block;font-size:.39em;letter-spacing:-.02em;color:var(--mint);margin-top:.28em}.intro{color:var(--muted);max-width:48rem;font-size:1.1rem;margin-top:1rem}.facts{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:1.35rem}.facts span{border:1px solid var(--line);background:var(--bg);border-radius:99px;padding:.27rem .65rem;font-size:.8rem;color:var(--muted)}
+.layout{display:grid;grid-template-columns:225px minmax(0,1fr);gap:clamp(1.4rem,4vw,4.4rem);align-items:start}.toc{position:sticky;top:1rem;margin-top:2rem;border:1px solid var(--line);background:var(--surface);border-radius:var(--radius);padding:.9rem;max-height:calc(100vh - 2rem);overflow:auto}.toc strong{display:block;padding:.15rem .55rem .4rem;font-size:.78rem;text-transform:uppercase;letter-spacing:.11em;color:var(--muted)}.toc a{display:block;text-decoration:none;border-radius:.35rem;padding:.24rem .55rem;color:var(--text);font-size:.88rem}.toc a:hover,.toc a:focus-visible{background:var(--panel);color:var(--mint)}main{min-width:0}section{padding:2rem 0;border-bottom:1px solid var(--line);scroll-margin-top:1rem}section:last-child{border:0}.source,figcaption,.note{color:var(--muted);font-size:.86rem;margin-top:.7rem}.note{border-left:3px solid var(--gold);padding:.1rem 0 .1rem .65rem}.source a{white-space:normal}
+figure{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:1rem;margin:1rem 0}.stack{display:grid;gap:.35rem;list-style:none;padding:0;margin:0}.stack li{display:grid;grid-template-columns:minmax(8rem,1fr) minmax(0,2.45fr);gap:.7rem;margin:0;padding:.65rem .8rem;border-radius:8px;background:var(--panel);border-left:4px solid var(--tone,var(--mint))}.stack strong{color:var(--tone,var(--mint))}.app{--tone:var(--mint)}.core{--tone:var(--blue)}.wire{--tone:var(--gold)}.crypto{--tone:var(--violet)}.net{--tone:var(--muted)}
+.packet,.flow{display:flex;gap:.35rem;align-items:stretch;flex-wrap:wrap}.packet+.packet{margin-top:.55rem}.part{flex:var(--span,1) 1 9rem;min-width:0;border:1px solid var(--tone,var(--line));border-radius:8px;padding:.55rem .65rem;background:var(--panel)}.part strong{display:block;color:var(--tone,var(--text));font-size:.9rem}.part span{display:block;color:var(--muted);font-size:.8rem;overflow-wrap:anywhere}.arrow{display:grid;place-items:center;color:var(--muted);align-self:center}.packet-label{margin-bottom:.45rem;font-weight:700;font-size:.85rem}.packet-label:not(:first-child){margin-top:.85rem}.table{overflow:auto;margin:1rem 0;border:1px solid var(--line);border-radius:var(--radius)}table{width:100%;border-collapse:collapse;text-align:left;font-size:.92rem}th,td{padding:.52rem .7rem;vertical-align:top;border-bottom:1px solid var(--line)}th{background:var(--panel);color:var(--mint);font-weight:650}tr:last-child td{border-bottom:0}.offset{white-space:nowrap;color:var(--gold)}td:first-child{font-weight:600}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:.7rem;margin:1rem 0}.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:1rem}.card h3{margin:0 0 .5rem}.card p{font-size:.92rem}.schemata{display:grid;gap:.45rem;margin-top:1rem}details{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:.45rem .7rem}summary{cursor:pointer;font-weight:650}details[open] summary{margin-bottom:.5rem}.filter{display:flex;gap:.65rem;align-items:center;flex-wrap:wrap;margin-top:1rem}.filter input{flex:1 1 12rem;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:.55rem;max-width:22rem;font:inherit}.filter [role=status]{color:var(--muted);font-size:.85rem}.code-id{color:var(--gold);margin-right:.55rem}.schema-route{color:var(--muted);font-size:.82rem;margin:.35rem 0}.skip{position:absolute;left:1rem;top:-4rem}.skip:focus{top:1rem;background:var(--bg);padding:.5rem}footer{border-top:1px solid var(--line);color:var(--muted);padding:1rem 0 2rem;font-size:.85rem}
+[hidden]{display:none!important}
+@media(max-width:840px){.wrap{width:calc(100% - 2rem)}.layout{display:block}.toc{position:static;margin-top:1rem;max-height:none;display:flex;flex-wrap:wrap}.toc strong{width:100%}.toc a{padding:.22rem .45rem}section{padding:1.55rem 0}}
+@media(max-width:450px){.stack li{grid-template-columns:1fr;gap:.1rem}.arrow{display:none}.part{flex-basis:7rem}h1{font-size:3.2rem}}
+@media print{:root{color-scheme:light;--bg:#fff;--surface:#fff;--panel:#eef3f5;--line:#c0cdd3;--text:#13212b;--muted:#394d57;--mint:#075e53;--blue:#233d72;--gold:#755211;--violet:#5b347b}.layout{display:block}.toc,.filter,.skip{display:none!important}.hero{background:none;padding:.6rem 0}.wrap{width:100%}h1{font-size:34pt}h2,h3{break-after:avoid}figure,tr,summary{break-inside:avoid}pre{background:#fff;white-space:pre-wrap}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to reference</a>
+<header class="hero">
+  <div class="wrap">
+    <p class="brand">CrownOS Continuity</p>
+    <h1>LLTS v1 <span>Protocol reference</span></h1>
+    <p class="intro">LLTS carries low-latency video, audio, input and device data between linked peers. Follow a payload from the application to the network, then look up the fields, delivery rules and message types.</p>
+    <div class="facts"><span>UDP data path</span><span>28-byte common header</span><span>8 packet kinds</span><span>Source revision <code>4a50e84</code></span></div>
+  </div>
+</header>
+<div class="wrap layout">
+<nav class="toc" aria-label="Contents">
+  <strong>Contents</strong>
+  <a href="#layers">Protocol layers</a><a href="#discovery">Discovery</a><a href="#security">Pairing and security</a><a href="#wire">Datagram format</a><a href="#delivery">Streams and delivery</a><a href="#path">Path and congestion</a><a href="#signaling">Application signaling</a><a href="#registry">Message registry</a><a href="#schemas">Shared schemas</a><a href="#implementation">Implementation map</a>
+</nav>
+<main id="main">
+<section id="layers">
+<h2>Protocol layers</h2>
+<figure>
+<ol class="stack">
+  <li class="app"><strong>Platform and node</strong><span>Encoded media, input events, device state and feature requests enter the protocol. The node manages peer lifecycle and applies feature policy.</span></li>
+  <li class="app"><strong>Signaling</strong><span>Application messages use a type code and Postcard body. Input events have their own length-prefixed Postcard encoding. Media carries codec bytes.</span></li>
+  <li class="core"><strong>Session and streams</strong><span>LLTS fragments frames and messages, applies reliability or repair, and schedules datagrams across streams.</span></li>
+  <li class="wire"><strong>Wire framing</strong><span>Each datagram gets the common header and a body selected by packet kind and, for Media, by stream class.</span></li>
+  <li class="crypto"><strong>Packet protection</strong><span>Noise establishes traffic secrets. ChaCha20-Poly1305 protects each established-session body and authenticates its clear header.</span></li>
+  <li class="net"><strong>Network</strong><span>The session driver exchanges UDP datagrams over IPv4 or IPv6. BLE and mDNS carry discovery beacons before a session starts.</span></li>
+</ol>
+<figcaption>Read down for send and up for receive. Discovery is a side channel that supplies candidates for the UDP session.</figcaption>
+</figure>
+<figure>
+<p class="packet-label">Established session — UDP payload</p>
+<div class="packet">
+<div class="part wire"><strong>Clear LLTS header</strong><span>28 bytes · authenticated as associated data</span></div>
+<div class="part crypto" style="--span:3"><strong>Encrypted body</strong><span>Kind-specific bytes · prefix present for Media, Repair and Control</span></div>
+<div class="part crypto"><strong>AEAD tag</strong><span>16 bytes · appended</span></div>
+</div>
+<p class="packet-label">Inside a decrypted single-fragment application Control packet</p>
+<div class="packet">
+<div class="part core"><strong>Transport sequence</strong><span>2 bytes · packet pacing and arrival reports</span></div>
+<div class="part core"><strong>Reliable envelope</strong><span>2-byte channel sequence + 2-byte cumulative ACK</span></div>
+<div class="part app"><strong>Message type</strong><span>2 bytes · e.g. <code>00 01</code> for Capabilities</span></div>
+<div class="part app" style="--span:2"><strong>Postcard body</strong><span>Application fields in schema order</span></div>
+</div>
+<figcaption>A multi-fragment message carries the type once, at the start of the reassembled message. Diagram widths are illustrative.</figcaption>
+</figure>
+</section>
+
+<section id="discovery">
+<h2>Discovery</h2>
+<p>Devices publish beacons over BLE service data UUID <code>0xFCF2</code> and DNS-SD service <code>_llts._udp</code>. The mDNS TXT record carries the same beacon as hex in <code>b</code> and the decimal UDP port in <code>p</code>. The platform supplies sightings and addresses to the node.</p>
+<figure>
+<p class="packet-label">Linked beacon · 24 bytes</p>
+<div class="packet">
+<div class="part wire"><strong>Bytes 0–2</strong><span>Version 1 · kind 1 · device class</span></div>
+<div class="part app" style="--span:2"><strong>Bytes 3–18</strong><span>16-byte rotating identifier</span></div>
+<div class="part wire"><strong>Bytes 19–23</strong><span>Low epoch byte · four reserved bytes</span></div>
+</div>
+<p class="packet-label">Pairing beacon · 12 bytes</p>
+<div class="packet">
+<div class="part wire"><strong>Bytes 0–3</strong><span>Version 1 · kind 2 · device class · flags</span></div>
+<div class="part app" style="--span:2"><strong>Bytes 4–11</strong><span>8-byte nonce for this pairing window</span></div>
+</div>
+</figure>
+<p>The beacon device-class bytes are 1 for Phone, 2 for Tablet, 3 for Watch and 4 for Computer. A linked peer resolves the rotating identifier with a 32-byte per-link discovery secret. The identifier is the first 16 output bytes of keyed BLAKE3 over the little-endian 64-bit epoch, where an epoch is 900 Unix seconds. The discovery key uses BLAKE3 derive-key context <code>crownos.llts.v1 discovery secret</code> over the long-term link secret. The link secret uses context <code>crownos.llts.v1 link secret</code> over the static X25519 shared value followed by the two static public keys in lexicographic byte order. Linked beacons send four zero reserved bytes. A pairing beacon carries the allowed methods in its flags (bit 0 for nearby code, bit 1 for QR). Repeated sightings can be grouped by identifier or pairing nonce.</p>
+<p class="source"><a href="../crates/llts-signaling/src/discovery/mod.rs">Discovery codecs</a> · <a href="../crates/llts-node/src/node/presence.rs">Node presence handling</a></p>
+</section>
+
+<section id="security">
+<h2>Pairing and security</h2>
+<figure>
+<div class="flow">
+<div class="part app"><strong>Discover or scan</strong><span>Resolve a linked beacon, select a nearby pairing beacon, or scan a QR offer.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part wire"><strong>Exchange Noise messages</strong><span>Initial contact uses tag 0. Replies route to the advertised sender tag.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part crypto"><strong>Establish trust</strong><span>Compare codes, authenticate the QR exchange, or verify an existing identity and timestamp.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part core"><strong>Seal session traffic</strong><span>Use the receiver’s tag, traffic keys and per-stream counters.</span></div>
+</div>
+<figcaption>Each peer chooses the tag the other peer puts on packets sent back to it.</figcaption>
+</figure>
+<div class="table"><table>
+<thead><tr><th scope="col">Pattern</th><th scope="col">Flights</th><th scope="col">Authentication and payload</th></tr></thead>
+<tbody>
+<tr><td><code>0</code> · XX</td><td>A → B → A → B</td><td>Nearby pairing. Message 0 carries a 32-byte BLAKE3 commitment to the initiator’s nonce. Message 1 carries the responder’s 32-byte nonce and Hello. Message 2 carries the initiator’s 32-byte nonce and Hello. The responder verifies the initiator’s commitment. Users compare and approve a six-digit code derived from the transcript and both nonces.</td></tr>
+<tr><td><code>1</code> · XXpsk3</td><td>A → B → A → B</td><td>QR pairing. Message 0 has an empty payload. Messages 1 and 2 exchange Hellos. A one-time 32-byte preshared key authenticates the exchange, and the scanner checks the responder’s static key against the offer.</td></tr>
+<tr><td><code>2</code> · IK</td><td>A → B → A</td><td>Reconnect to a trusted static key. Message 0 carries a 12-byte TAI64N timestamp and Hello. The responder checks trust and requires a timestamp newer than the last accepted timestamp for the peer, then sends its Hello in message 1.</td></tr>
+</tbody></table></div>
+<p>All three patterns use Noise 25519, ChaChaPoly and BLAKE2s. Hello uses Postcard fields in order <code>protocol_version: u8</code>, <code>capabilities: u64</code>, <code>session_tag: u16</code>, <code>name: String</code>, <code>class: DeviceClass</code>. The driver checks version 1 and the session tags. The Hello class is a Postcard enum in the order Laptop, Desktop, Phone, Tablet, Other. Device names are limited to 64 bytes. First-contact pairing requires an open pairing window. A QR offer has the form <code>llts1:</code> plus unpadded Base32 of a Postcard record containing version, static key, preshared key, socket addresses, expiration in Unix seconds and name. The offer contains 1–4 addresses. For IK, the responder commits the new connection when it receives its first authenticated session packet. If both peers dial at once, the session initiated by the lower static public key wins.</p>
+<p>The nearby verification code uses BLAKE3 derive-key context <code>crownos.llts.v1 pairing verification code</code> over the Noise handshake hash, initiator nonce and responder nonce in that order. Read the first 8 output bytes as a little-endian integer, reduce modulo 1,000,000 and display six digits.</p>
+<h3>Packet keys, nonces and replay</h3>
+<p>The Noise split gives one 32-byte traffic secret per direction. Packet keys use BLAKE3 derive-key context <code>crownos.llts.v1 packet key</code> over the traffic secret, one direction byte (1 for initiator to responder, 2 for the reverse), the little-endian <code>stream_id</code> and the little-endian 32-bit key epoch.</p>
+<figure>
+<div class="packet">
+<div class="part crypto"><strong>Nonce byte 0</strong><span>Sequence space</span></div>
+<div class="part crypto"><strong>Bytes 1–3</strong><span>Zero</span></div>
+<div class="part crypto" style="--span:2"><strong>Bytes 4–11</strong><span>Extended counter · u64 little-endian</span></div>
+</div>
+<figcaption>The receiver reconstructs this 12-byte nonce from the header and receive state. The wire carries the low 16 counter bits in the sequence field.</figcaption>
+</figure>
+<p>The receiver authenticates the packet and applies a 1,024-position replay window per counter space for each stream and key epoch. Probes can carry full counters to help the receiver recover after a long gap. The sender advances the key epoch after 120 seconds or 2<sup>32</sup> packets. <code>KEY_PHASE</code> carries the epoch parity, and the receiver can accept the previous epoch for up to 3 seconds.</p>
+<p class="source"><a href="../crates/llts-transport/src/security/mod.rs">Noise and packet ciphers</a> · <a href="../crates/llts-transport/src/pairing/qr.rs">QR offer schema</a> · <a href="../crates/llts-transport/src/pairing/trust_store.rs">Trust store</a></p>
+</section>
+
+<section id="wire">
+<h2>Datagram format</h2>
+<p>Offsets are zero-based. Fixed-width integers in the LLTS header and body framing use little-endian order. Postcard and Noise fields use their own encoding rules.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Byte offset</th><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td class="offset">0–1</td><td><code>magic</code></td><td>ASCII <code>LL</code> (<code>4c 4c</code>).</td></tr>
+<tr><td class="offset">2</td><td><code>version | kind</code></td><td>High nibble = version 1. Low nibble = kind 0–7.</td></tr>
+<tr><td class="offset">3</td><td><code>flags: u8</code></td><td>See the flag bits below.</td></tr>
+<tr><td class="offset">4–7</td><td><code>stream_id: u32</code></td><td>On the wire, index, class, low tag byte, high tag byte.</td></tr>
+<tr><td class="offset">8–9</td><td><code>sequence: u16</code></td><td>Low counter bits in the packet’s sequence space.</td></tr>
+<tr><td class="offset">10–11</td><td><code>frame_id: u16</code></td><td>Wrapping frame identifier or reliable message identifier.</td></tr>
+<tr><td class="offset">12–15</td><td><code>media_timestamp: u32</code></td><td>Wrapping capture ticks. Video uses 90 kHz and audio uses 48 kHz.</td></tr>
+<tr><td class="offset">16–17</td><td><code>packet_index: u16</code></td><td>Zero-based fragment index. For Repair this includes the number of data shards in the block.</td></tr>
+<tr><td class="offset">18–19</td><td><code>packet_count: u16</code></td><td>Nonzero, and greater than the packet index. For pipelined media the final count comes with <code>FRAME_END</code>.</td></tr>
+<tr><td class="offset">20–23</td><td><code>departure_micros: u32</code></td><td>Sender-local monotonic microseconds, wrapping about every 72 minutes.</td></tr>
+<tr><td class="offset">24–27</td><td><code>payload_offset: u32</code></td><td>Byte position in the frame or reliable message.</td></tr>
+</tbody></table></div>
+<p>As an integer, a stream ID is <code>(receiver_tag &lt;&lt; 16) | (class &lt;&lt; 8) | index</code>. For receiver tag <code>0xBEEF</code>, Video class <code>0x10</code> and index 3, its wire bytes are <code>03 10 ef be</code>.</p>
+<figure>
+<p class="packet-label">Example header · one-fragment video keyframe</p>
+<div class="packet">
+<div class="part wire"><strong>0–3 · Format</strong><span class="mono">4c 4c 10 03</span><span>LL, v1 Media, frame end + keyframe</span></div>
+<div class="part wire"><strong>4–7 · Stream</strong><span class="mono">03 10 ef be</span><span>Video index 3, receiver tag 0xBEEF</span></div>
+<div class="part wire"><strong>8–15 · Sequence and time</strong><span class="mono">2a 00 07 00 a0 8c 00 00</span><span>Sequence 42, frame 7, 36,000 capture ticks</span></div>
+<div class="part wire"><strong>16–27 · Fragment and departure</strong><span class="mono">00 00 01 00 40 42 0f 00 00 00 00 00</span><span>Index 0 of 1, departure 1,000,000 µs, byte offset 0</span></div>
+</div>
+<figcaption>The 28 header bytes stay visible in a sealed datagram. The transport sequence and codec bytes follow inside the ciphertext.</figcaption>
+</figure>
+<h3>Flag bits</h3>
+<div class="table"><table>
+<thead><tr><th scope="col">Bit</th><th scope="col">Name</th><th scope="col">Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>FRAME_END</code></td><td>Last fragment.</td></tr>
+<tr><td>1</td><td><code>KEYFRAME</code></td><td>Independent video frame or input key-state snapshot.</td></tr>
+<tr><td>2</td><td><code>SLICE_END</code></td><td>Last fragment of an independently decodable slice.</td></tr>
+<tr><td>3</td><td><code>DISCARDABLE</code></td><td>Congestion padding or a bare Control acknowledgement.</td></tr>
+<tr><td>4</td><td><code>RETRANSMISSION</code></td><td>Media retransmission with a fresh packet sequence and original sequence in its body.</td></tr>
+<tr><td>5</td><td><code>PATH_CHALLENGE</code></td><td>Probe used to validate a candidate address.</td></tr>
+<tr><td>6</td><td><code>KEY_PHASE</code></td><td>Parity of the sealing key epoch.</td></tr>
+<tr><td>7</td><td><code>UNORDERED</code></td><td>Reliable message eligible for out-of-order delivery.</td></tr>
+</tbody></table></div>
+<h3>Packet kinds and bodies</h3>
+<p>The table shows body fields in order, after decryption where applicable. <code>Prefix</code> means <code>transport_sequence:u16</code> and, when <code>RETRANSMISSION</code> is set, <code>original_sequence:u16</code>. The transport sequence counts paced packets across streams on a path.</p>
+<div class="table"><table>
+<thead><tr><th scope="col">Kind</th><th scope="col">Counter space</th><th scope="col">Body</th></tr></thead>
+<tbody>
+<tr><td>0 · Media</td><td>0 · Media or 1 · Retransmission</td><td>Prefix, then a video or audio fragment or an Input-class batch payload. Discardable padding can also use Media.</td></tr>
+<tr><td>1 · Repair</td><td>0 · Media or 1 · Retransmission</td><td>Prefix, then <code>first_data_index:u16</code>, <code>data_shard_count:u16</code>, <code>shard_bytes:u16</code>, <code>block_byte_offset:u32</code>, <code>block_byte_len:u32</code>, followed by parity bytes. The geometry is 14 bytes. Parity index is <code>packet_index − data_shard_count</code>.</td></tr>
+<tr><td>2 · Feedback</td><td>2 · Feedback</td><td><code>loss_per_mille:u16</code>, then 7-byte records of <code>transport_sequence:u16</code>, <code>arrival_micros:u32</code>, <code>ecn:u8</code>. ECN values 0, 1 and 2 mean not capable, capable and congestion experienced.</td></tr>
+<tr><td>3 · NACK</td><td>2 · Feedback</td><td>3-byte records of <code>first:u16</code>, <code>extra:u8</code>, each naming <code>extra + 1</code> missing stream sequences starting at <code>first</code>.</td></tr>
+<tr><td>4 · Control</td><td>4 · Control</td><td>Prefix, then <code>channel_sequence:u16</code>, <code>cumulative_ack:u16</code>, followed by reliable message fragment bytes. Used by both Control and Data streams.</td></tr>
+<tr><td>5 · Probe</td><td>3 · Probe</td><td><code>token:u32</code>, <code>record_count:u8</code>, then 13-byte records of <code>stream_id:u32</code>, <code>space:u8</code>, <code>counter:u64</code>, then optional padding.</td></tr>
+<tr><td>6 · ProbeAck</td><td>3 · Probe</td><td><code>token:u32</code>, <code>probe_arrival:u32</code>, <code>ack_departure:u32</code>. Times use receiver-local monotonic microseconds.</td></tr>
+<tr><td>7 · Handshake</td><td>None</td><td>Clear <code>pattern:u8</code>, <code>message_index:u8</code>, <code>sender_tag:u16</code>, then the Noise message. The established-session AEAD tag does not apply to this kind.</td></tr>
+</tbody></table></div>
+<p class="source"><a href="../crates/llts-wire/src/packet/mod.rs">Packet codec index</a> · <a href="../crates/llts-wire/tests/round_trip.rs">Wire round-trip tests</a></p>
+</section>
+
+<section id="delivery">
+<h2>Streams and delivery</h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Class</th><th scope="col">Carries</th><th scope="col">Delivery</th></tr></thead>
+<tbody>
+<tr><td><code>0x00</code> Control</td><td>Session and application signaling</td><td>Reliable and ordered.</td></tr>
+<tr><td><code>0x01</code> Data</td><td>Bulk replies and blobs</td><td>Reliable. The channel supports both ordered and unordered messages.</td></tr>
+<tr><td><code>0x10</code> Video</td><td>HEVC, H.264 or AV1</td><td>Deadline-based assembly with adaptive parity and retransmission.</td></tr>
+<tr><td><code>0x11</code> Audio</td><td>Opus</td><td>Deadline-based playout. The stream relies on codec-level redundancy for loss recovery.</td></tr>
+<tr><td><code>0x20</code> Input</td><td>Pointer, keyboard and touch</td><td>Unreliable packets with repeated event batches and periodic pressed-key snapshots.</td></tr>
+</tbody></table></div>
+<h3>Video packetization and repair</h3>
+<figure>
+<div class="flow">
+<div class="part app"><strong>Encoded frame</strong><span>The encoder submits one or more slices.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part core"><strong>Fragment each slice</strong><span>Stamp frame ID, index, offset and boundary flags.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part wire"><strong>Media + optional Repair</strong><span>Parity protects one slice. A NACK can request missing sequences.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>Assemble and play</strong><span>Restore fragments that arrive or can be repaired in time. Request a keyframe after loss of a decoder reference.</span></div>
+</div>
+<figcaption>Explicit offsets let a short slice-ending fragment precede a fragment from the next slice.</figcaption>
+</figure>
+<p>With the default 1,200-byte LLTS datagram budget, the maximum media fragment is <code>(1200 − 28 − 4 − 14 − 16) = 1138</code> bytes. The sizing rule rounds down to an even length. For example, a frame with slices of 1,500 and 1,000 bytes has three fragments at offsets 0, 1,138 and 1,500. The second ends its slice. The third ends its slice and the frame and carries the final count of 3.</p>
+<p>Reed–Solomon repair pads shards to an even common length within a block. The receiver uses the geometry to trim restored bytes. The adaptive policy considers observed loss and round-trip time. On a loss-prone link it starts adding parity at 2 per thousand loss when retransmission is viable. Retransmission requires a round trip below 8 ms. Wi-Fi and Ethernet also require loss at or below 3%. The receiver waits for reordering to settle before asking for a resend and accounts for the time left before playout. Reassembled frames enter an adaptive playout buffer.</p>
+<p>The core bounds media bookkeeping to 1,024 fragments, 8 repair blocks per frame, 256 parity shards per block, 4 frames in flight and 64 pending retransmissions. A session-level keyframe request uses reserved type <code>0x0001</code>, followed by class and index bytes.</p>
+<h3>Reliable messages</h3>
+<p>Each fragment uses its own channel sequence, while the header frame ID identifies the message. The cumulative acknowledgement covers all channel sequences through its value, including that value. It starts at <code>0xFFFF</code> before sequence 0. A bare acknowledgement uses <code>DISCARDABLE</code> and does not consume a channel sequence. A retransmitted reliable fragment keeps its channel sequence and takes a fresh header sequence.</p>
+<p>The delayed acknowledgement timer is 2 ms. The retransmit timer is <code>3 × RTT + 2 ms</code>, limited to 10 ms–1 s. A message can be up to 64 KiB, subject to the 64-fragment send limit at the current fragment size. The receive window keeps track of 256 sequences beyond its cumulative point.</p>
+<h3>Input data</h3>
+<figure>
+<div class="packet">
+<div class="part wire"><strong>Media packet</strong><span>Stream class <code>0x20</code> · transport sequence prefix</span></div>
+<div class="part core"><strong>Batch count</strong><span><code>u8</code> · newest batch first</span></div>
+<div class="part core" style="--span:2"><strong>Each batch</strong><span><code>batch_sequence:u16</code> · <code>events_len:u16</code> · event bytes</span></div>
+<div class="part app" style="--span:2"><strong>Each event</strong><span><code>len:u8</code> · Postcard <code>InputMessage { time_ms, event }</code></span></div>
+</div>
+<figcaption>One packet can repeat up to four recent batches. The receiver tracks batch sequence to deliver each batch at most once. When key state is set, a separate <code>KEYFRAME</code> packet carries the framed pressed-key events directly after the transport prefix, without the batch count or batch headers. It repeats every 500 ms.</figcaption>
+</figure>
+<p>Absolute positions use coordinates normalized to the target surface. Relative motion uses logical pixels. Key and button values use Linux evdev codes. Wheel deltas use 120 units per detent. The encoded Postcard event limit is 32 bytes. For example, <code>05 e8 07 03 1e 01</code> means a five-byte event body with time 1,000 ms, event variant Key, code 30 and pressed = true.</p>
+<p class="source"><a href="../crates/llts-core/src/channel/mod.rs">Reliable and input channels</a> · <a href="../crates/llts-core/src/send/sizing.rs">Sizing rule</a> · <a href="../crates/llts-core/src/repair/policy.rs">Repair policy</a> · <a href="../crates/llts-signaling/src/input/batch.rs">Input framing and test vector</a></p>
+</section>
+
+<section id="path">
+<h2>Path and congestion</h2>
+<figure>
+<div class="flow">
+<div class="part core"><strong>Send</strong><span>Stamp a path-wide transport sequence and departure time at release.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part wire"><strong>Receive</strong><span>Record arrival time and ECN. Send Feedback when due.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part core"><strong>Estimate</strong><span>Combine delivery rate, delay trends and loss to update the send budget.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>Apply</strong><span>Pace the next packets and update the encoder’s media budget.</span></div>
+</div>
+<figcaption>Arrival feedback closes the loop across all paced streams on the path.</figcaption>
+</figure>
+<p>The pacer serves Control, Input, Audio, Data and Video in that order when eligible. Data also has a separate clock limited to 15% of the rate. Full Input, Audio and Video lanes can drop old datagrams. UDP marking uses TOS <code>0x88</code> for Video Media and Repair, <code>0x00</code> for Data and <code>0xB8</code> for the remaining traffic.</p>
+<p>Feedback reports carry loss before repair. Reports flush on a completed frame, a full batch or a 5 ms timer. Probe/ProbeAck exchanges measure round-trip time and let the core estimate peer clock offset after subtracting the peer’s processing time. Probe bodies support padding and counter records. The shipped UDP driver starts from its configured datagram budget, which defaults to 1,200 bytes.</p>
+<p>An authenticated packet from a new address can start path validation. A <code>PATH_CHALLENGE</code> Probe and matching reply validate the candidate before traffic switches to it. Idle liveness probes use a 1 s interval, dropping to 250 ms while media is active. A peer expires after 5 seconds without receive activity.</p>
+<p class="source"><a href="../crates/llts-core/src/congestion/controller.rs">Congestion controller</a> · <a href="../crates/llts-core/src/session/peer.rs">Peer session</a> · <a href="../crates/llts-core/src/session/liveness.rs">Probe timers</a> · <a href="../crates/llts-transport/src/session/driver.rs">UDP session driver</a></p>
+</section>
+
+<section id="signaling">
+<h2>Application signaling</h2>
+<p>A complete signaling message starts with a fixed little-endian <code>u16</code> type and ends with a Postcard body. Types below <code>0x0100</code> belong to the session core. A receiver skips an unknown application type. A malformed body of a known type fails decoding. Several growing sets use transparent integer wrappers with a defined fallback, while enum variant order is significant for the Postcard schemas.</p>
+<div class="grid">
+<article class="card"><h3>Control · class 0, index 0</h3><p>Session setup, stream negotiation, subscriptions, commands and small requests share the ordered control stream.</p></article>
+<article class="card"><h3>Bulk · class 1, index 1</h3><p>Pages, events, counters and many request results use a separate reliable stream. Node messages on this lane use ordered delivery.</p></article>
+<article class="card"><h3>Blob · class 1, index 2</h3><p>Blob transfers and requests that must stay ordered with them use their own reliable stream.</p></article>
+</div>
+<h3>Session startup and features</h3>
+<p>After the driver establishes a session, both nodes send <code>Capabilities</code> with their codec preferences, capabilities and device class. Per-peer settings and the peer’s advertised features determine which requests cross. Some permissions, such as remote input and device control, are local grants. Media features use <code>OpenStream</code>, <code>AcceptStream</code> and <code>CloseStream</code>. An offer includes the feature, stream index and codec parameters. An acceptance echoes the stream and codec. The choosing side uses its first listed common codec.</p>
+<h3>State subscriptions</h3>
+<figure>
+<div class="flow">
+<div class="part app"><strong>Subscribe</strong><span>A topic mask selects documents the peer can share.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>Snapshot</strong><span>The owner sends the current documents. A selected topic absent from the snapshot clears a cached copy.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>Update</strong><span>Each update includes topic, owner incarnation, sequence and nested Postcard payload.</span></div>
+</div>
+<figcaption>Within an incarnation, the larger sequence wins. A changed incarnation lets the owner restart its sequence. Unsubscribe removes interest.</figcaption>
+</figure>
+<p>Topic bits 0–10, in order, are <a href="#type-DeviceInfo">DeviceInfo</a>, <a href="#type-Battery">Battery</a>, <a href="#type-MediaSession">MediaSession</a>, <a href="#type-CallState">CallState</a>, <a href="#type-Notifications">Notifications</a>, <a href="#type-Clipboard">Clipboard</a>, <a href="#type-Volume">Volume</a>, <a href="#type-Hotspot">Hotspot</a>, <a href="#type-Focus">Focus</a>, <a href="#type-LiveActivities">LiveActivities</a> and <a href="#type-AudioRoutes">AudioRoutes</a>. The node checks policy when subscribing or publishing. The default flush delay is 10 ms and coalesces changes to a topic.</p>
+<h3>Requests, pages and blobs</h3>
+<p>Request IDs correlate answers and cancellations with their requests. Pages use opaque cursors, up to 200 items and a 48 KiB encoded item budget. The application can send a larger payload using the Blob lane.</p>
+<figure>
+<div class="flow">
+<div class="part app"><strong>BlobStart</strong><span>Blob ID, purpose, part, total parts, length and metadata.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>BlobChunk × N</strong><span>Blob ID, byte offset and up to 48 KiB of data per chunk.</span></div><span class="arrow" aria-hidden="true">→</span>
+<div class="part app"><strong>BlobEnd</strong><span>Blob ID and 32-byte BLAKE3 digest of the bytes.</span></div>
+</div>
+<figcaption>BlobAck reports the cumulative byte count. BlobCancel identifies the side that cancelled. The per-blob size limit is 256 MiB, and the transport queue budget for the blob lane is 512 KiB.</figcaption>
+</figure>
+<p class="source"><a href="../crates/llts-signaling/src/message/envelope.rs">Application envelope</a> · <a href="../crates/llts-signaling/src/message/route.rs">Lane and feature gates</a> · <a href="../crates/llts-signaling/src/message/limits.rs">Application limits</a> · <a href="../crates/llts-node/src/node/features.rs">Feature handling</a></p>
+</section>
+
+<section id="registry">
+<h2>Message registry</h2>
+<p>Expand a type to see its body fields in serialization order. Type codes are shown as integers. Send the low byte first. Rust lifetimes describe borrowed data and add no bytes.</p>
+<div class="filter" id="filter" hidden>
+<label for="message-search">Filter messages</label>
+<input id="message-search" type="search" placeholder="Name, code, lane or feature" autocomplete="off">
+<span id="message-count" role="status"></span>
+</div>
+<div class="schemata" id="message-list">
+<details id="type-Capabilities"><summary><span class="mono code-id">0x0100</span>CapabilitiesV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/session.rs">session.rs</a></p>
+<pre>pub struct Capabilities {
+    pub video_codecs: <a href="#type-CodecList">CodecList</a>&lt;<a href="#type-VideoCodec">VideoCodec</a>&gt;,
+    pub audio_codecs: <a href="#type-CodecList">CodecList</a>&lt;<a href="#type-AudioCodec">AudioCodec</a>&gt;,
+    pub features: <a href="#type-FeatureSet">FeatureSet</a>,
+    pub device_class: <a href="#type-DeviceClass">DeviceClass</a>,
+}</pre>
+</details>
+<details id="type-Goodbye"><summary><span class="mono code-id">0x0101</span>GoodbyeV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/session.rs">session.rs</a></p>
+<pre>pub struct Goodbye {
+    pub reason: <a href="#type-GoodbyeReason">GoodbyeReason</a>,
+}</pre>
+</details>
+<details id="type-Rekey"><summary><span class="mono code-id">0x0102</span>RekeyV1</summary>
+<p class="schema-route">Control · registered schema · <a href="../crates/llts-signaling/src/message/session.rs">session.rs</a></p>
+<pre>pub struct Rekey {
+    pub epoch: u32,
+}</pre>
+</details>
+<details id="type-KeyframeRequest"><summary><span class="mono code-id">0x0103</span>KeyframeRequestV1</summary>
+<p class="schema-route">Control · registered schema · <a href="../crates/llts-signaling/src/message/session.rs">session.rs</a></p>
+<pre>pub struct KeyframeRequest {
+    pub stream: <a href="#type-StreamRef">StreamRef</a>,
+}</pre>
+</details>
+<details id="type-OpenStream"><summary><span class="mono code-id">0x0200</span>OpenStreamV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p>
+<pre>pub struct OpenStream {
+    pub index: u8,
+    pub purpose: <a href="#type-Feature">Feature</a>,
+    pub params: <a href="#type-StreamParams">StreamParams</a>,
+}</pre>
+</details>
+<details id="type-AcceptStream"><summary><span class="mono code-id">0x0201</span>AcceptStreamV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p>
+<pre>pub struct AcceptStream {
+    pub stream: <a href="#type-StreamRef">StreamRef</a>,
+    pub codec: <a href="#type-StreamCodec">StreamCodec</a>,
+}</pre>
+</details>
+<details id="type-CloseStream"><summary><span class="mono code-id">0x0202</span>CloseStreamV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p>
+<pre>pub struct CloseStream {
+    pub stream: <a href="#type-StreamRef">StreamRef</a>,
+}</pre>
+</details>
+<details id="type-Subscribe"><summary><span class="mono code-id">0x0300</span>SubscribeV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/state.rs">state.rs</a></p>
+<pre>pub struct Subscribe {
+    pub topics: <a href="#type-TopicSet">TopicSet</a>,
+}</pre>
+</details>
+<details id="type-Unsubscribe"><summary><span class="mono code-id">0x0301</span>UnsubscribeV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/state.rs">state.rs</a></p>
+<pre>pub struct Unsubscribe {
+    pub topics: <a href="#type-TopicSet">TopicSet</a>,
+}</pre>
+</details>
+<details id="type-Update"><summary><span class="mono code-id">0x0302</span>UpdateV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/state.rs">state.rs</a></p>
+<pre>pub struct Update&lt;&#x27;a&gt; {
+    pub topic: <a href="#type-Topic">Topic</a>,
+    pub version: <a href="#type-Version">Version</a>,
+    #[serde(serialize_with = &quot;crate::util::serde_bytes::serialize&quot;)]
+    pub payload: &amp;&#x27;a [u8],
+}</pre>
+</details>
+<details id="type-Snapshot"><summary><span class="mono code-id">0x0303</span>SnapshotV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/state.rs">state.rs</a></p>
+<pre>pub struct Snapshot&lt;&#x27;a&gt; {
+    pub topics: <a href="#type-TopicSet">TopicSet</a>,
+    #[serde(borrow)]
+    pub updates: Vec&lt;<a href="#type-Update">Update</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+</details>
+<details id="type-Call"><summary><span class="mono code-id">0x0400</span>CallV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub enum Call&lt;&#x27;a&gt; {
+    Pickup { call_id: &amp;&#x27;a str },
+    Decline { call_id: &amp;&#x27;a str },
+    Hangup { call_id: &amp;&#x27;a str },
+    Dial { number: &amp;&#x27;a str },
+}</pre>
+</details>
+<details id="type-Media"><summary><span class="mono code-id">0x0401</span>MediaV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub enum Media {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Seek { percent: u8 },
+}</pre>
+</details>
+<details id="type-Reply"><summary><span class="mono code-id">0x0402</span>ReplyV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub struct Reply&lt;&#x27;a&gt; {
+    pub conversation_id: &amp;&#x27;a str,
+    pub text: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-SetVolume"><summary><span class="mono code-id">0x0403</span>SetVolumeV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub struct SetVolume {
+    pub percent: u8,
+    pub muted: bool,
+}</pre>
+</details>
+<details id="type-Lock"><summary><span class="mono code-id">0x0404</span>LockV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub struct Lock;</pre>
+</details>
+<details id="type-SetHotspot"><summary><span class="mono code-id">0x0405</span>SetHotspotV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub struct SetHotspot {
+    pub enabled: bool,
+}</pre>
+</details>
+<details id="type-FileOffer"><summary><span class="mono code-id">0x0406</span>FileOfferV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p>
+<pre>pub struct FileOffer {
+    pub ffsp_transfer_id: <a href="#type-FfspTransferId">FfspTransferId</a>,
+}</pre>
+</details>
+<details id="type-OpenUri"><summary><span class="mono code-id">0x0407</span>OpenUriV1</summary>
+<p class="schema-route">Control · Links · <a href="../crates/llts-signaling/src/message/links.rs">links.rs</a></p>
+<pre>pub struct OpenUri&lt;&#x27;a&gt; {
+    pub uri: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-LiveActivityAction"><summary><span class="mono code-id">0x0408</span>LiveActivityActionV1</summary>
+<p class="schema-route">Control · LiveActivities · <a href="../crates/llts-signaling/src/message/links.rs">links.rs</a></p>
+<pre>pub struct LiveActivityAction&lt;&#x27;a&gt; {
+    pub activity_id: &amp;&#x27;a str,
+    pub action_id: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-Ring"><summary><span class="mono code-id">0x0409</span>RingV1</summary>
+<p class="schema-route">Control · FindMy · <a href="../crates/llts-signaling/src/message/find.rs">find.rs</a></p>
+<pre>pub struct Ring {
+    pub action: <a href="#type-RingAction">RingAction</a>,
+}</pre>
+</details>
+<details id="type-WifiCredentials"><summary><span class="mono code-id">0x040A</span>WifiCredentialsV1</summary>
+<p class="schema-route">Control · WifiSharing · <a href="../crates/llts-signaling/src/message/wifi.rs">wifi.rs</a></p>
+<pre>pub struct WifiCredentials&lt;&#x27;a&gt; {
+    pub request: Option&lt;<a href="#type-RequestId">RequestId</a>&gt;,
+    pub ssid: &amp;&#x27;a str,
+    pub security: <a href="#type-WifiSecurity">WifiSecurity</a>,
+    pub passphrase: &amp;&#x27;a str,
+    pub hidden: bool,
+}</pre>
+</details>
+<details id="type-TakeHeadset"><summary><span class="mono code-id">0x040B</span>TakeHeadsetV1</summary>
+<p class="schema-route">Control · AudioHandoff · <a href="../crates/llts-signaling/src/message/headset.rs">headset.rs</a></p>
+<pre>pub struct TakeHeadset&lt;&#x27;a&gt; {
+    pub address: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-ReleaseHeadset"><summary><span class="mono code-id">0x040C</span>ReleaseHeadsetV1</summary>
+<p class="schema-route">Control · AudioHandoff · <a href="../crates/llts-signaling/src/message/headset.rs">headset.rs</a></p>
+<pre>pub struct ReleaseHeadset&lt;&#x27;a&gt; {
+    pub address: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-FileListening"><summary><span class="mono code-id">0x040D</span>FileListeningV1</summary>
+<p class="schema-route">Control · Files · <a href="../crates/llts-signaling/src/message/files.rs">files.rs</a></p>
+<pre>pub struct FileListening&lt;&#x27;a&gt; {
+    pub ffsp_transfer_id: <a href="#type-FfspTransferId">FfspTransferId</a>,
+    pub address: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-FilePush"><summary><span class="mono code-id">0x040E</span>FilePushV1</summary>
+<p class="schema-route">Control · Files · <a href="../crates/llts-signaling/src/message/files.rs">files.rs</a></p>
+<pre>pub struct FilePush&lt;&#x27;a&gt; {
+    pub ffsp_transfer_id: <a href="#type-FfspTransferId">FfspTransferId</a>,
+    pub name: &amp;&#x27;a str,
+    pub len: u64,
+}</pre>
+</details>
+<details id="type-StartMirror"><summary><span class="mono code-id">0x0500</span>StartMirrorV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartMirror {
+    pub direction: <a href="#type-Direction">Direction</a>,
+    pub limits: <a href="#type-VideoLimits">VideoLimits</a>,
+    pub remote_input: bool,
+}</pre>
+</details>
+<details id="type-StartCamera"><summary><span class="mono code-id">0x0501</span>StartCameraV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartCamera {
+    pub lens: <a href="#type-CameraLens">CameraLens</a>,
+    pub limits: <a href="#type-VideoLimits">VideoLimits</a>,
+}</pre>
+</details>
+<details id="type-StartMic"><summary><span class="mono code-id">0x0502</span>StartMicV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartMic;</pre>
+</details>
+<details id="type-StartMonitor"><summary><span class="mono code-id">0x0503</span>StartMonitorV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartMonitor {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_mhz: u32,
+    pub scale_120: u16,
+    pub placement: <a href="#type-Edge">Edge</a>,
+}</pre>
+</details>
+<details id="type-UnicursorEnter"><summary><span class="mono code-id">0x0504</span>UnicursorEnterV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct UnicursorEnter {
+    pub edge: <a href="#type-Edge">Edge</a>,
+    pub position: <a href="#type-EdgePosition">EdgePosition</a>,
+}</pre>
+</details>
+<details id="type-UnicursorLeave"><summary><span class="mono code-id">0x0505</span>UnicursorLeaveV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct UnicursorLeave {
+    pub edge: <a href="#type-Edge">Edge</a>,
+    pub position: <a href="#type-EdgePosition">EdgePosition</a>,
+}</pre>
+</details>
+<details id="type-Stop"><summary><span class="mono code-id">0x0506</span>StopV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct Stop {
+    pub feature: <a href="#type-Feature">Feature</a>,
+}</pre>
+</details>
+<details id="type-StartCast"><summary><span class="mono code-id">0x0507</span>StartCastV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartCast {
+    pub direction: <a href="#type-Direction">Direction</a>,
+    pub limits: <a href="#type-VideoLimits">VideoLimits</a>,
+}</pre>
+</details>
+<details id="type-StartAudio"><summary><span class="mono code-id">0x0508</span>StartAudioV1</summary>
+<p class="schema-route">Control · handled by the node · <a href="../crates/llts-signaling/src/message/feature.rs">feature.rs</a></p>
+<pre>pub struct StartAudio {
+    pub direction: <a href="#type-Direction">Direction</a>,
+}</pre>
+</details>
+<details id="type-DragEnter"><summary><span class="mono code-id">0x0509</span>DragEnterV1</summary>
+<p class="schema-route">Control · DragDrop · <a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p>
+<pre>pub struct DragEnter&lt;&#x27;a&gt; {
+    pub drag: <a href="#type-DragId">DragId</a>,
+    pub edge: <a href="#type-Edge">Edge</a>,
+    pub position: <a href="#type-EdgePosition">EdgePosition</a>,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-DragItem">DragItem</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+</details>
+<details id="type-DragDrop"><summary><span class="mono code-id">0x050A</span>DragDropV1</summary>
+<p class="schema-route">Control · DragDrop · <a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p>
+<pre>pub struct DragDrop {
+    pub drag: <a href="#type-DragId">DragId</a>,
+}</pre>
+</details>
+<details id="type-DragCancel"><summary><span class="mono code-id">0x050B</span>DragCancelV1</summary>
+<p class="schema-route">Control · DragDrop · <a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p>
+<pre>pub struct DragCancel {
+    pub drag: <a href="#type-DragId">DragId</a>,
+}</pre>
+</details>
+<details id="type-RequestFailed"><summary><span class="mono code-id">0x0600</span>RequestFailedV1</summary>
+<p class="schema-route">Bulk · session or request scope · <a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p>
+<pre>pub struct RequestFailed&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub error: <a href="#type-RequestError">RequestError</a>,
+    pub detail: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-RequestDone"><summary><span class="mono code-id">0x0601</span>RequestDoneV1</summary>
+<p class="schema-route">Bulk · session or request scope · <a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p>
+<pre>pub struct RequestDone&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub reference: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-ListConversations"><summary><span class="mono code-id">0x0602</span>ListConversationsV1</summary>
+<p class="schema-route">Control · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct ListConversations&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub page: <a href="#type-PageRequest">PageRequest</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-ConversationPage"><summary><span class="mono code-id">0x0603</span>ConversationPageV1</summary>
+<p class="schema-route">Bulk · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct ConversationPage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-Conversation">Conversation</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub next: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-ListMessages"><summary><span class="mono code-id">0x0604</span>ListMessagesV1</summary>
+<p class="schema-route">Control · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct ListMessages&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub thread_id: u64,
+    #[serde(borrow)]
+    pub page: <a href="#type-PageRequest">PageRequest</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-MessagePage"><summary><span class="mono code-id">0x0605</span>MessagePageV1</summary>
+<p class="schema-route">Bulk · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct MessagePage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub thread_id: u64,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-MessageItem">MessageItem</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub next: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-SendMessage"><summary><span class="mono code-id">0x0606</span>SendMessageV1</summary>
+<p class="schema-route">Blob · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct SendMessage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub thread_id: Option&lt;u64&gt;,
+    #[serde(borrow)]
+    pub recipients: Vec&lt;&amp;&#x27;a str&gt;,
+    pub text: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub attachments: Vec&lt;<a href="#type-AttachmentSpec">AttachmentSpec</a>&lt;&#x27;a&gt;&gt;,
+    pub sim_slot: Option&lt;u8&gt;,
+}</pre>
+</details>
+<details id="type-MarkRead"><summary><span class="mono code-id">0x0607</span>MarkReadV1</summary>
+<p class="schema-route">Control · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct MarkRead {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub thread_id: u64,
+}</pre>
+</details>
+<details id="type-ListCallLog"><summary><span class="mono code-id">0x0608</span>ListCallLogV1</summary>
+<p class="schema-route">Control · CallHistory · <a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p>
+<pre>pub struct ListCallLog&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub page: <a href="#type-PageRequest">PageRequest</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-CallLogPage"><summary><span class="mono code-id">0x0609</span>CallLogPageV1</summary>
+<p class="schema-route">Bulk · CallHistory · <a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p>
+<pre>pub struct CallLogPage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-CallLogEntry">CallLogEntry</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub next: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-ListVoicemail"><summary><span class="mono code-id">0x060A</span>ListVoicemailV1</summary>
+<p class="schema-route">Control · CallHistory · <a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p>
+<pre>pub struct ListVoicemail&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub page: <a href="#type-PageRequest">PageRequest</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-VoicemailPage"><summary><span class="mono code-id">0x060B</span>VoicemailPageV1</summary>
+<p class="schema-route">Bulk · CallHistory · <a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p>
+<pre>pub struct VoicemailPage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-Voicemail">Voicemail</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub next: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-ListContacts"><summary><span class="mono code-id">0x060C</span>ListContactsV1</summary>
+<p class="schema-route">Control · Contacts · <a href="../crates/llts-signaling/src/message/contacts.rs">contacts.rs</a></p>
+<pre>pub struct ListContacts&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub page: <a href="#type-PageRequest">PageRequest</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-ContactPage"><summary><span class="mono code-id">0x060D</span>ContactPageV1</summary>
+<p class="schema-route">Bulk · Contacts · <a href="../crates/llts-signaling/src/message/contacts.rs">contacts.rs</a></p>
+<pre>pub struct ContactPage&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    #[serde(borrow)]
+    pub items: Vec&lt;<a href="#type-Contact">Contact</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub next: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-FetchBlob"><summary><span class="mono code-id">0x060E</span>FetchBlobV1</summary>
+<p class="schema-route">Control · feature specified in the body · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct FetchBlob&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub feature: u8,
+    pub key: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-Capture"><summary><span class="mono code-id">0x060F</span>CaptureV1</summary>
+<p class="schema-route">Control · Capture · <a href="../crates/llts-signaling/src/message/capture.rs">capture.rs</a></p>
+<pre>pub struct Capture {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub kind: <a href="#type-CaptureKind">CaptureKind</a>,
+    pub max_edge: u16,
+}</pre>
+</details>
+<details id="type-Locate"><summary><span class="mono code-id">0x0610</span>LocateV1</summary>
+<p class="schema-route">Control · FindMy · <a href="../crates/llts-signaling/src/message/find.rs">find.rs</a></p>
+<pre>pub struct Locate {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+}</pre>
+</details>
+<details id="type-Location"><summary><span class="mono code-id">0x0611</span>LocationV1</summary>
+<p class="schema-route">Bulk · FindMy · <a href="../crates/llts-signaling/src/message/find.rs">find.rs</a></p>
+<pre>pub struct Location {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub latitude_e7: i32,
+    pub longitude_e7: i32,
+    pub accuracy_m: u32,
+    pub altitude_m: Option&lt;i32&gt;,
+    pub fix_unix_ms: u64,
+}</pre>
+</details>
+<details id="type-WifiRequest"><summary><span class="mono code-id">0x0612</span>WifiRequestV1</summary>
+<p class="schema-route">Control · WifiSharing · <a href="../crates/llts-signaling/src/message/wifi.rs">wifi.rs</a></p>
+<pre>pub struct WifiRequest&lt;&#x27;a&gt; {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+    pub ssid: &amp;&#x27;a str,
+}</pre>
+</details>
+<details id="type-RequestCancel"><summary><span class="mono code-id">0x0613</span>RequestCancelV1</summary>
+<p class="schema-route">Control · session or request scope · <a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p>
+<pre>pub struct RequestCancel {
+    pub request: <a href="#type-RequestId">RequestId</a>,
+}</pre>
+</details>
+<details id="type-MessageEvent"><summary><span class="mono code-id">0x0700</span>MessageEventV1</summary>
+<p class="schema-route">Bulk · Messages · <a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p>
+<pre>pub struct MessageEvent&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub change: <a href="#type-MessageChange">MessageChange</a>&lt;&#x27;a&gt;,
+}</pre>
+</details>
+<details id="type-BlobStart"><summary><span class="mono code-id">0x0701</span>BlobStartV1</summary>
+<p class="schema-route">Blob · session or request scope · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct BlobStart&lt;&#x27;a&gt; {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub purpose: <a href="#type-BlobPurpose">BlobPurpose</a>,
+    pub part: u16,
+    pub parts: u16,
+    pub len: u64,
+    pub mime: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+</details>
+<details id="type-BlobChunk"><summary><span class="mono code-id">0x0702</span>BlobChunkV1</summary>
+<p class="schema-route">Blob · session or request scope · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct BlobChunk&lt;&#x27;a&gt; {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub offset: u64,
+    #[serde(serialize_with = &quot;crate::util::serde_bytes::serialize&quot;)]
+    pub bytes: &amp;&#x27;a [u8],
+}</pre>
+</details>
+<details id="type-BlobEnd"><summary><span class="mono code-id">0x0703</span>BlobEndV1</summary>
+<p class="schema-route">Blob · session or request scope · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct BlobEnd {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub digest: [u8; 32],
+}</pre>
+</details>
+<details id="type-BlobAck"><summary><span class="mono code-id">0x0704</span>BlobAckV1</summary>
+<p class="schema-route">Blob · session or request scope · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct BlobAck {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub received: u64,
+}</pre>
+</details>
+<details id="type-BlobCancel"><summary><span class="mono code-id">0x0705</span>BlobCancelV1</summary>
+<p class="schema-route">Blob · session or request scope · <a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p>
+<pre>pub struct BlobCancel {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub canceller: <a href="#type-BlobRole">BlobRole</a>,
+    pub reason: <a href="#type-BlobCancelReason">BlobCancelReason</a>,
+}</pre>
+</details>
+<details id="type-MessageCounters"><summary><span class="mono code-id">0x0706</span>MessageCountersV1</summary>
+<p class="schema-route">Bulk · Messages · <a href="../crates/llts-signaling/src/message/counters.rs">counters.rs</a></p>
+<pre>pub struct MessageCounters {
+    pub revision: u64,
+    pub unread: u32,
+    pub capabilities: MessageCapabilities,
+    pub mms_max_bytes: u32,
+}</pre>
+</details>
+<details id="type-CallCounters"><summary><span class="mono code-id">0x0707</span>CallCountersV1</summary>
+<p class="schema-route">Bulk · CallHistory · <a href="../crates/llts-signaling/src/message/counters.rs">counters.rs</a></p>
+<pre>pub struct CallCounters {
+    pub call_log_revision: u64,
+    pub voicemail_revision: u64,
+    pub missed: u32,
+    pub unheard_voicemails: u32,
+    pub capabilities: CallCapabilities,
+}</pre>
+</details>
+<details id="type-ContactCounters"><summary><span class="mono code-id">0x0708</span>ContactCountersV1</summary>
+<p class="schema-route">Bulk · Contacts · <a href="../crates/llts-signaling/src/message/counters.rs">counters.rs</a></p>
+<pre>pub struct ContactCounters {
+    pub revision: u64,
+    pub count: u32,
+    pub capabilities: ContactCapabilities,
+}</pre>
+</details>
+</div>
+<p class="source"><a href="../crates/llts-signaling/src/message/registry.rs">Numeric registry and validation dispatch</a> · <a href="../crates/llts-signaling/src/message/route.rs">Application routing</a></p>
+</section>
+
+<section id="schemas">
+<h2>Shared schemas</h2>
+<p>These types are used inside signaling bodies, input events or topic documents. Postcard encodes struct fields in order and enum variants by zero-based declaration index. Rust enum discriminants shown in the schemas can also serve as fixed wire values where the surrounding format defines them. A numeric wrapper with named constants carries the integer itself.</p>
+<div class="schemata">
+<details id="type-Attachment"><summary>Attachment</summary>
+<pre>pub struct Attachment&lt;&#x27;a&gt; {
+    pub key: &amp;&#x27;a str,
+    pub mime: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+    pub len: u64,
+    #[serde(borrow)]
+    pub thumbnail_key: Option&lt;&amp;&#x27;a str&gt;,
+    pub width: u16,
+    pub height: u16,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-AttachmentSpec"><summary>AttachmentSpec</summary>
+<pre>pub struct AttachmentSpec&lt;&#x27;a&gt; {
+    pub blob: <a href="#type-BlobId">BlobId</a>,
+    pub len: u64,
+    pub mime: &amp;&#x27;a str,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-AudioCodec"><summary>AudioCodec</summary>
+<pre>pub enum AudioCodec {
+    Opus,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/codec.rs">codec.rs</a></p></details>
+<details id="type-AudioParams"><summary>AudioParams</summary>
+<pre>pub struct AudioParams {
+    pub codec: <a href="#type-AudioCodec">AudioCodec</a>,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_ms: u8,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p></details>
+<details id="type-AudioRoutes"><summary>AudioRoutes</summary>
+<pre>pub struct AudioRoutes&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub headsets: Vec&lt;<a href="#type-Headset">Headset</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/audio_routes.rs">audio_routes.rs</a></p></details>
+<details id="type-Battery"><summary>Battery</summary>
+<pre>pub struct Battery {
+    pub percent: u8,
+    pub charging: bool,
+    pub time_to_empty_min: Option&lt;u16&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/battery.rs">battery.rs</a></p></details>
+<details id="type-BlobCancelReason"><summary>BlobCancelReason</summary>
+<pre>BlobCancelReason(u8) {
+    CANCELLED = 0,
+    TOO_LARGE = 1,
+    FAILED = 2,
+    DIGEST_MISMATCH = 3,
+    UNEXPECTED = 4,
+    PERMISSION_DENIED = 5,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p></details>
+<details id="type-BlobId"><summary>BlobId</summary>
+<pre>pub struct BlobId(pub u32);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p></details>
+<details id="type-BlobPurpose"><summary>BlobPurpose</summary>
+<pre>pub enum BlobPurpose {
+    Response(<a href="#type-RequestId">RequestId</a>),
+    MessageAttachment(<a href="#type-RequestId">RequestId</a>),
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p></details>
+<details id="type-BlobRole"><summary>BlobRole</summary>
+<pre>pub enum BlobRole {
+    Sender,
+    Receiver,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/blob.rs">blob.rs</a></p></details>
+<details id="type-CallInfo"><summary>CallInfo</summary>
+<pre>pub struct CallInfo&lt;&#x27;a&gt; {
+    pub call_id: &amp;&#x27;a str,
+    pub number: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub contact_name: Option&lt;&amp;&#x27;a str&gt;,
+    pub status: <a href="#type-CallStatus">CallStatus</a>,
+    pub answered_unix_ms: Option&lt;u64&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/call_state.rs">call_state.rs</a></p></details>
+<details id="type-CallKind"><summary>CallKind</summary>
+<pre>CallKind(u8) {
+    INCOMING = 1,
+    OUTGOING = 2,
+    MISSED = 3,
+    VOICEMAIL = 4,
+    REJECTED = 5,
+    BLOCKED = 6,
+    ANSWERED_EXTERNALLY = 7,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p></details>
+<details id="type-CallLogEntry"><summary>CallLogEntry</summary>
+<pre>pub struct CallLogEntry&lt;&#x27;a&gt; {
+    pub entry_id: &amp;&#x27;a str,
+    pub number: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+    #[serde(borrow)]
+    pub contact_key: Option&lt;&amp;&#x27;a str&gt;,
+    pub kind: <a href="#type-CallKind">CallKind</a>,
+    pub start_unix_ms: u64,
+    pub duration_s: u32,
+    pub is_new: bool,
+    pub sim_slot: Option&lt;u8&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p></details>
+<details id="type-CallState"><summary>CallState</summary>
+<pre>pub struct CallState&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub calls: Vec&lt;<a href="#type-CallInfo">CallInfo</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/call_state.rs">call_state.rs</a></p></details>
+<details id="type-CallStatus"><summary>CallStatus</summary>
+<pre>pub enum CallStatus {
+    Ringing,
+    Dialing,
+    Active,
+    Held,
+    Ended,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/call_state.rs">call_state.rs</a></p></details>
+<details id="type-CameraLens"><summary>CameraLens</summary>
+<pre>pub enum CameraLens {
+    Back,
+    Front,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/options.rs">options.rs</a></p></details>
+<details id="type-CaptureKind"><summary>CaptureKind</summary>
+<pre>CaptureKind(u8) {
+    PHOTO = 0,
+    SCAN_PDF = 1,
+    SCAN_JPEG = 2,
+    SKETCH = 3,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/capture.rs">capture.rs</a></p></details>
+<details id="type-Chronometer"><summary>Chronometer</summary>
+<pre>pub struct Chronometer {
+    pub base_unix_ms: u64,
+    pub counts_down: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/live_activity.rs">live_activity.rs</a></p></details>
+<details id="type-Clipboard"><summary>Clipboard</summary>
+<pre>pub struct Clipboard&lt;&#x27;a&gt; {
+    pub mime: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub content: <a href="#type-ClipboardContent">ClipboardContent</a>&lt;&#x27;a&gt;,
+    pub stamp: HybridTimestamp,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/clipboard.rs">clipboard.rs</a></p></details>
+<details id="type-ClipboardContent"><summary>ClipboardContent</summary>
+<pre>pub enum ClipboardContent&lt;&#x27;a&gt; {
+    Inline(#[serde(serialize_with = &quot;crate::util::serde_bytes::serialize&quot;)] &amp;&#x27;a [u8]),
+    Offer {
+        ffsp_transfer_id: <a href="#type-FfspTransferId">FfspTransferId</a>,
+        len: u64,
+    },
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/clipboard.rs">clipboard.rs</a></p></details>
+<details id="type-ClipboardOrder"><summary>ClipboardOrder</summary>
+<pre>pub struct ClipboardOrder {
+    pub stamp: HybridTimestamp,
+    pub origin: <a href="#type-DeviceId">DeviceId</a>,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/clipboard.rs">clipboard.rs</a></p></details>
+<details id="type-CodecList"><summary>CodecList</summary>
+<p class="schema-route">MAX_CODECS is 4.</p>
+<pre>pub type CodecList&lt;C&gt; = heapless::Vec&lt;C, MAX_CODECS&gt;;</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/codec.rs">codec.rs</a></p></details>
+<details id="type-Contact"><summary>Contact</summary>
+<pre>pub struct Contact&lt;&#x27;a&gt; {
+    pub contact_key: &amp;&#x27;a str,
+    pub name: &amp;&#x27;a str,
+    pub starred: bool,
+    #[serde(borrow)]
+    pub phones: Vec&lt;<a href="#type-ContactPhone">ContactPhone</a>&lt;&#x27;a&gt;&gt;,
+    #[serde(borrow)]
+    pub emails: Vec&lt;&amp;&#x27;a str&gt;,
+    #[serde(borrow)]
+    pub organization: Option&lt;&amp;&#x27;a str&gt;,
+    #[serde(borrow)]
+    pub photo_key: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/contacts.rs">contacts.rs</a></p></details>
+<details id="type-ContactPhone"><summary>ContactPhone</summary>
+<pre>pub struct ContactPhone&lt;&#x27;a&gt; {
+    pub number: &amp;&#x27;a str,
+    pub kind: <a href="#type-PhoneKind">PhoneKind</a>,
+    #[serde(borrow)]
+    pub label: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/contacts.rs">contacts.rs</a></p></details>
+<details id="type-Conversation"><summary>Conversation</summary>
+<pre>pub struct Conversation&lt;&#x27;a&gt; {
+    pub thread_id: u64,
+    #[serde(borrow)]
+    pub participants: Vec&lt;<a href="#type-Participant">Participant</a>&lt;&#x27;a&gt;&gt;,
+    pub participant_count: u16,
+    pub snippet: &amp;&#x27;a str,
+    pub last_unix_ms: u64,
+    pub unread: u32,
+    pub has_attachments: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-DeliveryStatus"><summary>DeliveryStatus</summary>
+<pre>DeliveryStatus(u8) {
+    NONE = 0,
+    PENDING = 1,
+    SENT = 2,
+    DELIVERED = 3,
+    FAILED = 4,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-DeviceClass"><summary>DeviceClass</summary>
+<p class="schema-route">The declaration gives the discovery beacon bytes. Postcard uses variant ordinals 0–3.</p>
+<pre>pub enum DeviceClass {
+    Phone = 1,
+    Tablet = 2,
+    Watch = 3,
+    Computer = 4,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/device/device_class.rs">device_class.rs</a></p></details>
+<details id="type-DeviceId"><summary>DeviceId</summary>
+<pre>pub struct DeviceId(pub [u8; 32]);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/device/device_id.rs">device_id.rs</a></p></details>
+<details id="type-DeviceInfo"><summary>DeviceInfo</summary>
+<pre>pub struct DeviceInfo&lt;&#x27;a&gt; {
+    pub name: &amp;&#x27;a str,
+    pub model: &amp;&#x27;a str,
+    pub class: <a href="#type-DeviceClass">DeviceClass</a>,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/device_info.rs">device_info.rs</a></p></details>
+<details id="type-Direction"><summary>Direction</summary>
+<pre>pub enum Direction {
+    ToPeer,
+    FromPeer,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/options.rs">options.rs</a></p></details>
+<details id="type-DragId"><summary>DragId</summary>
+<pre>pub struct DragId(pub u32);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p></details>
+<details id="type-DragItem"><summary>DragItem</summary>
+<pre>pub struct DragItem&lt;&#x27;a&gt; {
+    pub kind: <a href="#type-DragItemKind">DragItemKind</a>,
+    pub mime: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+    pub len: u64,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p></details>
+<details id="type-DragItemKind"><summary>DragItemKind</summary>
+<pre>DragItemKind(u8) {
+    TEXT = 0,
+    IMAGE = 1,
+    FILE = 2,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/drag.rs">drag.rs</a></p></details>
+<details id="type-Edge"><summary>Edge</summary>
+<pre>pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/options.rs">options.rs</a></p></details>
+<details id="type-EdgePosition"><summary>EdgePosition</summary>
+<pre>pub struct EdgePosition(pub u16);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/options.rs">options.rs</a></p></details>
+<details id="type-Feature"><summary>Feature</summary>
+<p class="schema-route">Declaration order gives FeatureSet bit positions 0–24.</p>
+<pre>pub enum Feature {
+    Mirror,
+    Camera,
+    Mic,
+    Monitor,
+    Unicursor,
+    Calls,
+    <a href="#type-Clipboard">Clipboard</a>,
+    <a href="#type-Notifications">Notifications</a>,
+    <a href="#type-Battery">Battery</a>,
+    <a href="#type-Hotspot">Hotspot</a>,
+    Files,
+    Messages,
+    CallHistory,
+    Contacts,
+    <a href="#type-Capture">Capture</a>,
+    <a href="#type-DragDrop">DragDrop</a>,
+    Cast,
+    AudioHandoff,
+    <a href="#type-Focus">Focus</a>,
+    <a href="#type-LiveActivities">LiveActivities</a>,
+    WifiSharing,
+    FindMy,
+    Links,
+    RemoteInput,
+    DeviceControl,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/device/feature.rs">feature.rs</a></p></details>
+<details id="type-FeatureSet"><summary>FeatureSet</summary>
+<pre>pub struct FeatureSet(u32);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/device/feature.rs">feature.rs</a></p></details>
+<details id="type-FfspTransferId"><summary>FfspTransferId</summary>
+<pre>pub struct FfspTransferId(pub u32);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/command.rs">command.rs</a></p></details>
+<details id="type-Focus"><summary>Focus</summary>
+<pre>pub struct Focus&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub mode: <a href="#type-FocusMode">FocusMode</a>&lt;&#x27;a&gt;,
+    pub until_unix_ms: Option&lt;u64&gt;,
+    pub stamp: HybridTimestamp,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/focus.rs">focus.rs</a></p></details>
+<details id="type-FocusMode"><summary>FocusMode</summary>
+<pre>pub enum FocusMode&lt;&#x27;a&gt; {
+    Off,
+    DoNotDisturb,
+    Named(&amp;&#x27;a str),
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/focus.rs">focus.rs</a></p></details>
+<details id="type-GoodbyeReason"><summary>GoodbyeReason</summary>
+<pre>pub enum GoodbyeReason {
+    Shutdown,
+    Unpaired,
+    Idle,
+    Replaced,
+    ProtocolError,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/session.rs">session.rs</a></p></details>
+<details id="type-Headset"><summary>Headset</summary>
+<pre>pub struct Headset&lt;&#x27;a&gt; {
+    pub address: &amp;&#x27;a str,
+    pub name: &amp;&#x27;a str,
+    pub connected: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/audio_routes.rs">audio_routes.rs</a></p></details>
+<details id="type-Hotspot"><summary>Hotspot</summary>
+<pre>pub struct Hotspot&lt;&#x27;a&gt; {
+    pub enabled: bool,
+    #[serde(borrow)]
+    pub ssid: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/hotspot.rs">hotspot.rs</a></p></details>
+<details id="type-Incarnation"><summary>Incarnation</summary>
+<pre>pub struct Incarnation(u64);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/version.rs">version.rs</a></p></details>
+<details id="type-InputEvent"><summary>InputEvent</summary>
+<pre>pub enum InputEvent {
+    PointerMotion {
+        x: f32,
+        y: f32,
+    },
+    PointerButton {
+        button: u32,
+        pressed: bool,
+    },
+    Scroll {
+        horizontal_v120: i32,
+        vertical_v120: i32,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    TouchDown {
+        id: i32,
+        x: f32,
+        y: f32,
+    },
+    TouchMotion {
+        id: i32,
+        x: f32,
+        y: f32,
+    },
+    TouchUp {
+        id: i32,
+    },
+    TouchCancel,
+    Frame,
+    PointerRelative {
+        dx: f32,
+        dy: f32,
+    },
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/input/event.rs">event.rs</a></p></details>
+<details id="type-InputMessage"><summary>InputMessage</summary>
+<pre>pub struct InputMessage {
+    pub time_ms: u32,
+    pub event: <a href="#type-InputEvent">InputEvent</a>,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/input/event.rs">event.rs</a></p></details>
+<details id="type-LiveActivities"><summary>LiveActivities</summary>
+<pre>pub struct LiveActivities&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub activities: Vec&lt;<a href="#type-LiveActivity">LiveActivity</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/live_activity.rs">live_activity.rs</a></p></details>
+<details id="type-LiveActivity"><summary>LiveActivity</summary>
+<pre>pub struct LiveActivity&lt;&#x27;a&gt; {
+    pub id: &amp;&#x27;a str,
+    pub package: &amp;&#x27;a str,
+    pub app: &amp;&#x27;a str,
+    pub title: &amp;&#x27;a str,
+    pub text: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub short_text: Option&lt;&amp;&#x27;a str&gt;,
+    #[serde(borrow)]
+    pub category: Option&lt;&amp;&#x27;a str&gt;,
+    pub progress: Option&lt;<a href="#type-LiveProgress">LiveProgress</a>&gt;,
+    pub chronometer: Option&lt;<a href="#type-Chronometer">Chronometer</a>&gt;,
+    pub promoted: bool,
+    pub color_argb: Option&lt;u32&gt;,
+    #[serde(borrow)]
+    pub actions: Vec&lt;<a href="#type-NotificationAction">NotificationAction</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/live_activity.rs">live_activity.rs</a></p></details>
+<details id="type-LiveProgress"><summary>LiveProgress</summary>
+<pre>pub struct LiveProgress {
+    pub value: u32,
+    pub max: u32,
+    pub indeterminate: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/live_activity.rs">live_activity.rs</a></p></details>
+<details id="type-MediaSession"><summary>MediaSession</summary>
+<pre>pub struct MediaSession&lt;&#x27;a&gt; {
+    pub app: &amp;&#x27;a str,
+    pub title: &amp;&#x27;a str,
+    pub artist: &amp;&#x27;a str,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub playing: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/media_session.rs">media_session.rs</a></p></details>
+<details id="type-MessageChange"><summary>MessageChange</summary>
+<pre>pub enum MessageChange&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    Added(<a href="#type-MessageItem">MessageItem</a>&lt;&#x27;a&gt;),
+    #[serde(borrow)]
+    Updated(<a href="#type-MessageItem">MessageItem</a>&lt;&#x27;a&gt;),
+    Deleted {
+        thread_id: u64,
+        message_id: &amp;&#x27;a str,
+    },
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-MessageFolder"><summary>MessageFolder</summary>
+<pre>MessageFolder(u8) {
+    INBOX = 1,
+    SENT = 2,
+    DRAFT = 3,
+    OUTBOX = 4,
+    FAILED = 5,
+    QUEUED = 6,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-MessageItem"><summary>MessageItem</summary>
+<pre>pub struct MessageItem&lt;&#x27;a&gt; {
+    pub thread_id: u64,
+    pub message_id: &amp;&#x27;a str,
+    pub folder: <a href="#type-MessageFolder">MessageFolder</a>,
+    #[serde(borrow)]
+    pub sender: Option&lt;&amp;&#x27;a str&gt;,
+    pub unix_ms: u64,
+    #[serde(borrow)]
+    pub text: Option&lt;&amp;&#x27;a str&gt;,
+    pub text_truncated: bool,
+    pub read: bool,
+    pub status: <a href="#type-DeliveryStatus">DeliveryStatus</a>,
+    #[serde(borrow)]
+    pub attachments: Vec&lt;<a href="#type-Attachment">Attachment</a>&lt;&#x27;a&gt;&gt;,
+    pub attachments_omitted: u16,
+    pub sim_slot: Option&lt;u8&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-MuxClass"><summary>MuxClass</summary>
+<p class="schema-route">The declaration gives the stream header class bytes. In Postcard StreamRef, these variants use ordinals 0–4.</p>
+<pre>pub enum MuxClass {
+    Control = 0x00,
+    Data = 0x01,
+    Video = 0x10,
+    Audio = 0x11,
+    Input = 0x20,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/stream_ref.rs">stream_ref.rs</a></p></details>
+<details id="type-Notification"><summary>Notification</summary>
+<pre>pub struct Notification&lt;&#x27;a&gt; {
+    pub id: &amp;&#x27;a str,
+    pub app: &amp;&#x27;a str,
+    pub title: &amp;&#x27;a str,
+    pub body: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub actions: Vec&lt;<a href="#type-NotificationAction">NotificationAction</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/notification.rs">notification.rs</a></p></details>
+<details id="type-NotificationAction"><summary>NotificationAction</summary>
+<pre>pub struct NotificationAction&lt;&#x27;a&gt; {
+    pub id: &amp;&#x27;a str,
+    pub label: &amp;&#x27;a str,
+    pub accepts_text: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/notification.rs">notification.rs</a></p></details>
+<details id="type-Notifications"><summary>Notifications</summary>
+<pre>pub struct Notifications&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub active: Vec&lt;<a href="#type-Notification">Notification</a>&lt;&#x27;a&gt;&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/notification.rs">notification.rs</a></p></details>
+<details id="type-PageRequest"><summary>PageRequest</summary>
+<pre>pub struct PageRequest&lt;&#x27;a&gt; {
+    #[serde(borrow)]
+    pub cursor: Option&lt;&amp;&#x27;a str&gt;,
+    pub limit: u16,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p></details>
+<details id="type-Participant"><summary>Participant</summary>
+<pre>pub struct Participant&lt;&#x27;a&gt; {
+    pub address: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+    #[serde(borrow)]
+    pub contact_key: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/messages.rs">messages.rs</a></p></details>
+<details id="type-PhoneKind"><summary>PhoneKind</summary>
+<pre>PhoneKind(u8) {
+    HOME = 1,
+    MOBILE = 2,
+    WORK = 3,
+    OTHER = 7,
+    MAIN = 12,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/contacts.rs">contacts.rs</a></p></details>
+<details id="type-RequestError"><summary>RequestError</summary>
+<pre>RequestError(u8) {
+    UNSUPPORTED = 0,
+    PERMISSION_DENIED = 1,
+    NOT_FOUND = 2,
+    BUSY = 3,
+    CANCELLED = 4,
+    TOO_LARGE = 5,
+    TIMEOUT = 6,
+    FAILED = 7,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p></details>
+<details id="type-RequestId"><summary>RequestId</summary>
+<pre>pub struct RequestId(pub u32);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/request.rs">request.rs</a></p></details>
+<details id="type-RingAction"><summary>RingAction</summary>
+<pre>pub enum RingAction {
+    Start,
+    <a href="#type-Stop">Stop</a>,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/find.rs">find.rs</a></p></details>
+<details id="type-StreamCodec"><summary>StreamCodec</summary>
+<pre>pub enum StreamCodec {
+    Video(<a href="#type-VideoCodec">VideoCodec</a>),
+    Audio(<a href="#type-AudioCodec">AudioCodec</a>),
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/codec.rs">codec.rs</a></p></details>
+<details id="type-StreamParams"><summary>StreamParams</summary>
+<pre>pub enum StreamParams {
+    Video(<a href="#type-VideoParams">VideoParams</a>),
+    Audio(<a href="#type-AudioParams">AudioParams</a>),
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p></details>
+<details id="type-StreamRef"><summary>StreamRef</summary>
+<pre>pub struct StreamRef {
+    pub class: <a href="#type-MuxClass">MuxClass</a>,
+    pub index: u8,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/stream_ref.rs">stream_ref.rs</a></p></details>
+<details id="type-Topic"><summary>Topic</summary>
+<p class="schema-route">Declaration order gives TopicSet bit positions 0–10.</p>
+<pre>pub enum Topic {
+    <a href="#type-DeviceInfo">DeviceInfo</a>,
+    <a href="#type-Battery">Battery</a>,
+    <a href="#type-MediaSession">MediaSession</a>,
+    <a href="#type-CallState">CallState</a>,
+    <a href="#type-Notifications">Notifications</a>,
+    <a href="#type-Clipboard">Clipboard</a>,
+    <a href="#type-Volume">Volume</a>,
+    <a href="#type-Hotspot">Hotspot</a>,
+    <a href="#type-Focus">Focus</a>,
+    <a href="#type-LiveActivities">LiveActivities</a>,
+    <a href="#type-AudioRoutes">AudioRoutes</a>,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/topic.rs">topic.rs</a></p></details>
+<details id="type-TopicSet"><summary>TopicSet</summary>
+<pre>pub struct TopicSet(u16);</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/topic.rs">topic.rs</a></p></details>
+<details id="type-Version"><summary>Version</summary>
+<pre>pub struct Version {
+    pub incarnation: <a href="#type-Incarnation">Incarnation</a>,
+    pub seq: u64,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/version.rs">version.rs</a></p></details>
+<details id="type-VideoCodec"><summary>VideoCodec</summary>
+<pre>pub enum VideoCodec {
+    Hevc,
+    H264,
+    Av1,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/codec.rs">codec.rs</a></p></details>
+<details id="type-VideoLimits"><summary>VideoLimits</summary>
+<pre>pub struct VideoLimits {
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_fps: u16,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/options.rs">options.rs</a></p></details>
+<details id="type-VideoParams"><summary>VideoParams</summary>
+<pre>pub struct VideoParams {
+    pub codec: <a href="#type-VideoCodec">VideoCodec</a>,
+    pub width: u16,
+    pub height: u16,
+    pub fps_mhz: u32,
+    pub bitrate_kbps: u32,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/stream.rs">stream.rs</a></p></details>
+<details id="type-Voicemail"><summary>Voicemail</summary>
+<pre>pub struct Voicemail&lt;&#x27;a&gt; {
+    pub voicemail_id: &amp;&#x27;a str,
+    pub number: &amp;&#x27;a str,
+    #[serde(borrow)]
+    pub name: Option&lt;&amp;&#x27;a str&gt;,
+    pub received_unix_ms: u64,
+    pub duration_s: u32,
+    pub heard: bool,
+    #[serde(borrow)]
+    pub transcript: Option&lt;&amp;&#x27;a str&gt;,
+    pub transcript_truncated: bool,
+    #[serde(borrow)]
+    pub audio_key: Option&lt;&amp;&#x27;a str&gt;,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/phone.rs">phone.rs</a></p></details>
+<details id="type-Volume"><summary>Volume</summary>
+<pre>pub struct Volume {
+    pub percent: u8,
+    pub muted: bool,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/state/payload/volume.rs">volume.rs</a></p></details>
+<details id="type-WifiSecurity"><summary>WifiSecurity</summary>
+<pre>WifiSecurity(u8) {
+    OPEN = 0,
+    OWE = 1,
+    WEP = 2,
+    WPA_PSK = 3,
+    WPA3_SAE = 4,
+}</pre>
+<p class="schema-route"><a href="../crates/llts-signaling/src/message/wifi.rs">wifi.rs</a></p></details>
+</div>
+</section>
+
+<section id="implementation">
+<h2>Implementation map</h2>
+<div class="table"><table>
+<thead><tr><th scope="col">Crate</th><th scope="col">Role</th><th scope="col">Start here</th></tr></thead>
+<tbody>
+<tr><td><code>llts-wire</code></td><td>Allocation-free packet codecs and protocol identifiers.</td><td><a href="../crates/llts-wire/src/packet/mod.rs">Packet formats</a></td></tr>
+<tr><td><code>llts-core</code></td><td>Session, stream multiplexing, clocks, pacing, repair, playout and buffers. The host supplies time and I/O.</td><td><a href="../crates/llts-core/src/session/peer.rs">PeerSession</a> · <a href="../crates/llts-core/tests/session_loopback.rs">Session loopback tests</a></td></tr>
+<tr><td><code>llts-transport</code></td><td>UDP socket, batched I/O, Noise handshake, trust store, packet ciphers and peer address routing.</td><td><a href="../crates/llts-transport/src/session/driver.rs">Driver</a> · <a href="../crates/llts-transport/tests/secure_link.rs">Secure link tests</a></td></tr>
+<tr><td><code>llts-signaling</code></td><td>Discovery codecs, application messages, topic state and input encoding.</td><td><a href="../crates/llts-signaling/tests/messages.rs">Message fixtures</a> · <a href="../crates/llts-signaling/tests/discovery.rs">Discovery tests</a></td></tr>
+<tr><td><code>llts-node</code></td><td>Peer presence, pairing, reconnect, sync and feature policy. The host passes in sightings and driver events and executes the node’s outputs.</td><td><a href="../crates/llts-node/src/input.rs">Inputs</a> · <a href="../crates/llts-node/src/output.rs">Outputs</a> · <a href="../crates/llts-node/tests/real_driver.rs">Driver integration tests</a></td></tr>
+<tr><td><code>llts-android</code></td><td>JNI bridge, Android runtime and platform media adapters. The bridge’s JSON formats are local interfaces.</td><td><a href="../crates/llts-android/src/bridge/mod.rs">JNI bridge</a> · <a href="../crates/llts-android/src/runtime/mod.rs">Runtime</a></td></tr>
+<tr><td><code>llts-bench</code></td><td>Runs media through the protocol over loopback sockets to measure latency under simulated loss.</td><td><a href="../crates/llts-bench/src/loopback.rs">Loopback workload</a> · <a href="../justfile">Benchmark commands</a></td></tr>
+</tbody></table></div>
+<p>The checked-out transport implements UDP. Wi-Fi, Ethernet and USB are link profiles in the core. A platform can run UDP over a network interface provided by USB.</p>
+</section>
+</main>
+</div>
+<footer><div class="wrap">LLTS protocol v1 · implementation reference for revision <code>4a50e8476f626f4a6ec1fb6bab70428f1f885445</code></div></footer>
+<script>
+const registry = document.getElementById('message-list');
+const messages = Array.from(registry.querySelectorAll('details'), element => ({
+  element,
+  text: [element.querySelector('summary').textContent, element.querySelector('.schema-route').textContent]
+    .join(' ').toLowerCase(),
+}));
+const search = document.getElementById('message-search');
+const count = document.getElementById('message-count');
+
+function filterMessages() {
+  const terms = search.value.trim().toLowerCase().split(/\s+/);
+  let shown = 0;
+  for (const { element, text } of messages) {
+    element.hidden = !terms.every(term => text.includes(term));
+    if (!element.hidden) shown++;
+  }
+  count.textContent = shown + ' of ' + messages.length + ' messages';
+}
+
+function openLinkedSchema() {
+  const target = document.getElementById(location.hash.slice(1));
+  if (target?.tagName !== 'DETAILS') return;
+  if (target.hidden) {
+    search.value = '';
+    filterMessages();
+  }
+  target.open = true;
+  target.scrollIntoView();
+}
+
+search.addEventListener('input', filterMessages);
+window.addEventListener('hashchange', openLinkedSchema);
+document.getElementById('filter').hidden = false;
+filterMessages();
+openLinkedSchema();
+</script>
+</body>
+</html>
