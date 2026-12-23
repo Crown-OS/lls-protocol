@@ -72,7 +72,25 @@ impl SessionSocket {
 
     /// Blocks until a datagram is waiting or `timeout` passes, returning whether one is.
     pub fn wait_readable(&self, timeout: Option<Duration>) -> Result<bool, TransportError> {
-        Ok(poll_readable(self.socket.as_raw_fd(), timeout)?)
+        let mut primary = [watch(self.socket.as_raw_fd())];
+        Ok(poll_readable(&mut primary, timeout)?)
+    }
+
+    pub(crate) fn wait_with_backups<'a>(
+        &self,
+        backups: impl Iterator<Item = std::os::fd::BorrowedFd<'a>>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let mut backups = backups.peekable();
+        if backups.peek().is_none() {
+            self.wait_readable(Some(timeout))?;
+        } else {
+            let mut descriptors: Vec<_> = std::iter::once(watch(self.socket.as_raw_fd()))
+                .chain(backups.map(|fd| watch(fd.as_raw_fd())))
+                .collect();
+            poll_readable(&mut descriptors, Some(timeout))?;
+        }
+        Ok(())
     }
 }
 
@@ -86,18 +104,15 @@ impl AsRawFd for SessionSocket {
     unsafe_code,
     reason = "poll(2) has no std wrapper, and the driver must wait on a socket without a runtime"
 )]
-fn poll_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+fn poll_readable(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<bool> {
+    let count =
+        libc::nfds_t::try_from(descriptors.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let millis = timeout.map_or(-1, |timeout| {
         libc::c_int::try_from(timeout.as_millis().max(u128::from(!timeout.is_zero())))
             .unwrap_or(libc::c_int::MAX)
     });
-    // SAFETY: `descriptor` is a valid `pollfd` for the duration of the call and the count is one.
-    let outcome = unsafe { libc::poll(&raw mut descriptor, 1, millis) };
+    // SAFETY: the slice holds count live descriptors until poll returns.
+    let outcome = unsafe { libc::poll(descriptors.as_mut_ptr(), count, millis) };
     match outcome {
         -1 => {
             let error = io::Error::last_os_error();
@@ -108,6 +123,14 @@ fn poll_readable(fd: RawFd, timeout: Option<Duration>) -> io::Result<bool> {
             }
         }
         0 => Ok(false),
-        _ => Ok(descriptor.revents & libc::POLLIN != 0),
+        _ => Ok(descriptors.iter().any(|fd| fd.revents & libc::POLLIN != 0)),
+    }
+}
+
+const fn watch(fd: RawFd) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     }
 }

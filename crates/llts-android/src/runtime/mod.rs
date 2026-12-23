@@ -75,13 +75,12 @@ impl Instance {
             })
             .collect();
 
-        let driver = Driver::bind(
+        let mut driver = Driver::bind(
             config.bind_address(),
             identity.clone(),
             trust,
             DriverConfig::new(config.name.as_str(), driver_class(config.class)),
         )?;
-        let port = driver.local_addr()?.port();
         let clock = NodeClock::start();
         let node = Node::new(
             &identity,
@@ -94,10 +93,49 @@ impl Instance {
         let (waker, wake) = wake_pair()?;
         let (commands, command_queue) = mpsc::channel();
         let (events, event_queue) = mpsc::sync_channel(EVENT_BACKLOG);
+        let advertisements = SharedAdvertisements::default();
+        let file_events = events.clone();
+        let notify = move |peer, event| {
+            let progress = matches!(
+                event,
+                llts_node::multipath::FileEvent::Progress { .. }
+                    | llts_node::multipath::FileEvent::Receiving { .. }
+            );
+            let encoded = event_json::file_event(&peer, event);
+            if progress {
+                let _ = file_events.try_send(encoded);
+            } else {
+                let _ = file_events.send(encoded);
+            }
+        };
+        // A port assigned for UDP can already have a TCP listener.
+        let mut retries = 8;
+        let files = loop {
+            match llts_node::multipath::FileService::bind(
+                driver.local_addr()?,
+                directory.join("received"),
+                notify.clone(),
+            ) {
+                Ok(files) => break Some(files.with_power_saver(config.power_saver)),
+                Err(error)
+                    if config.port == 0
+                        && retries > 0
+                        && error.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    retries -= 1;
+                    driver.rebind(config.bind_address())?;
+                }
+                Err(error) => {
+                    log::warn!("LLTS file listener unavailable: {error}");
+                    break None;
+                }
+            }
+        };
+        let port = driver.local_addr()?.port();
         let _ = events.try_send(event_json::ready(&node.id(), port));
         let _ = events.try_send(event_json::app_event(&AppEvent::DevicesChanged, &node));
-        let advertisements = SharedAdvertisements::default();
         let wiring = Wiring {
+            files,
             commands: command_queue,
             wake,
             waker: waker.clone(),

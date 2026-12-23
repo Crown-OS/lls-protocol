@@ -93,6 +93,7 @@ pub struct LanePacer {
     next_departure: Instant,
     next_data_departure: Instant,
     lanes: [LaneQueue; PacerLane::COUNT],
+    held_until: [Instant; PacerLane::COUNT],
     capacity_bytes: usize,
     dropped_on_overflow: u64,
 }
@@ -107,6 +108,7 @@ impl LanePacer {
             next_departure: Instant::SESSION_START,
             next_data_departure: Instant::SESSION_START,
             lanes: [(); PacerLane::COUNT].map(|()| LaneQueue::new()),
+            held_until: [Instant::SESSION_START; PacerLane::COUNT],
             capacity_bytes,
             dropped_on_overflow: 0,
         }
@@ -126,6 +128,51 @@ impl LanePacer {
 
     pub fn queued_datagrams(&self, lane: PacerLane) -> usize {
         self.lane(lane).map_or(0, |queue| queue.queue.len())
+    }
+
+    /// Bytes waiting in every lane together.
+    pub fn queued_bytes(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.queued_bytes).sum()
+    }
+
+    /// How long the queued bytes take to leave at the current rate.
+    pub fn backlog_time(&self) -> Duration {
+        self.rate
+            .transmission_time(u32::try_from(self.queued_bytes()).unwrap_or(u32::MAX))
+    }
+
+    /// How long a datagram queued now in `lane` waits behind `lane` and every lane ahead of it.
+    pub fn backlog_time_through(&self, lane: PacerLane) -> Duration {
+        let bytes: usize = self
+            .lanes
+            .iter()
+            .take(lane.index() + 1)
+            .map(|queue| queue.queued_bytes)
+            .sum();
+        self.rate
+            .transmission_time(u32::try_from(bytes).unwrap_or(u32::MAX))
+    }
+
+    /// Moves every queued datagram to `other`, keeping lanes and order, as when a path closes.
+    pub fn transfer_to(&mut self, other: &mut Self) {
+        for lane in PacerLane::ALL {
+            let Some(queue) = self.lanes.get_mut(lane.index()) else {
+                continue;
+            };
+            while let Some(datagram) = queue.pop() {
+                other.enqueue(lane, datagram);
+            }
+        }
+    }
+
+    /// Keeps `lane` from releasing anything before `until`, while the other lanes go on.
+    ///
+    /// A stream that moves here from a slower path waits until its last datagrams on the old
+    /// path have arrived, so the peer does not read the overtaking as loss.
+    pub fn hold_lane(&mut self, lane: PacerLane, until: Instant) {
+        if let Some(held) = self.held_until.get_mut(lane.index()) {
+            *held = (*held).max(until);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -179,22 +226,34 @@ impl LanePacer {
     pub fn next_departure(&self, now: Instant) -> Option<Instant> {
         let earliest = now.saturating_sub(self.burst_tolerance);
         let clock = self.next_departure.max(earliest);
-        let others_waiting = PacerLane::ALL
+        PacerLane::ALL
             .into_iter()
-            .filter(|lane| *lane != PacerLane::Data)
-            .any(|lane| self.queued_datagrams(lane) > 0);
-        if others_waiting {
-            return Some(clock);
-        }
-        (self.queued_datagrams(PacerLane::Data) > 0)
-            .then(|| clock.max(self.next_data_departure.max(earliest)))
+            .filter(|lane| self.queued_datagrams(*lane) > 0)
+            .map(|lane| {
+                let release = clock.max(self.held_until(lane));
+                if lane == PacerLane::Data {
+                    release.max(self.next_data_departure.max(earliest))
+                } else {
+                    release
+                }
+            })
+            .min()
     }
 
     fn eligible_lane(&self, now: Instant) -> Option<PacerLane> {
         let data_allowed = !self.next_data_departure.is_after(now);
         PacerLane::ALL.into_iter().find(|lane| {
-            self.queued_datagrams(*lane) > 0 && (*lane != PacerLane::Data || data_allowed)
+            self.queued_datagrams(*lane) > 0
+                && !self.held_until(*lane).is_after(now)
+                && (*lane != PacerLane::Data || data_allowed)
         })
+    }
+
+    fn held_until(&self, lane: PacerLane) -> Instant {
+        self.held_until
+            .get(lane.index())
+            .copied()
+            .unwrap_or(Instant::SESSION_START)
     }
 
     fn lane(&self, lane: PacerLane) -> Option<&LaneQueue> {

@@ -21,6 +21,15 @@ pub enum MultipathError {
     #[error("frame of {len} bytes exceeds the lane's {max} byte limit")]
     FrameTooLong { len: usize, max: usize },
 
+    #[error("no randomness available for the lane challenge")]
+    Randomness(#[from] getrandom::Error),
+
+    #[error("lane frame limit is outside the supported range")]
+    InvalidProfile,
+
+    #[error("the session queue is full")]
+    Backpressure,
+
     #[error("the frame failed authentication")]
     NotAuthentic,
 

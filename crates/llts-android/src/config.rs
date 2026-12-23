@@ -19,6 +19,8 @@ pub(crate) const DEFAULT_LLTS_PORT: u16 = 47_470;
 pub(crate) struct StartConfig {
     pub(crate) name: String,
     #[serde(default)]
+    pub(crate) power_saver: bool,
+    #[serde(default)]
     pub(crate) model: String,
     #[serde(default = "phone")]
     pub(crate) class: DeviceClass,

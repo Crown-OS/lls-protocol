@@ -131,31 +131,39 @@ fn a_resumed_object_moves_only_the_missing_chunks() {
 
     let mut rig = Rig::new(Tuning::default());
     rig.side_b.resume = Some(ResumeState::new(&layout, &bitmap, digests));
+    rig.side_b.disk = Some(bytes.clone());
     rig.connect(USB, LaneProfile::USB_ACCESSORY, 280_000, 250);
-    rig.offer(bytes.clone());
+    let object = rig.offer(bytes.clone());
     rig.run_until(5_000_000, 100, both_verified);
     let carried = rig.bytes_sent_on(USB);
     assert!(
         carried < (bytes.len() as u64) * 6 / 10,
         "carried {carried} bytes for a half-held object"
     );
+    assert_eq!(rig.side_b.chunks_read_back, bitmap.completed());
+    assert_eq!(rig.side_b.received[&object], bytes);
 }
 
 #[test]
-fn a_changed_source_is_reported_corrupt() {
+fn a_resumed_chunk_that_changed_on_disk_is_sent_again() {
     let bytes = payload(4 * MIB);
     let layout = ChunkLayout::for_len(bytes.len() as u64).unwrap();
     let mut bitmap = ChunkBitmap::new(layout.count());
     bitmap.insert(0);
     let mut digests = vec![[0; 32]; layout.count() as usize];
-    digests[0] = [9; 32];
+    let first = layout.len_at(0).unwrap() as usize;
+    digests[0] = chunk_digest(&layout, 0, &bytes[..first]).unwrap();
+    let mut disk = bytes.clone();
+    disk[17] ^= 1;
 
     let mut rig = Rig::new(Tuning::default());
     rig.side_b.resume = Some(ResumeState::new(&layout, &bitmap, digests));
+    rig.side_b.disk = Some(disk);
     rig.connect(USB, LaneProfile::USB_ACCESSORY, 280_000, 250);
-    rig.offer(bytes);
-    rig.run_until(5_000_000, 100, |rig| !rig.side_b.finished.is_empty());
-    assert_eq!(rig.side_b.finished[0].2, ObjectOutcome::Corrupt);
+    let object = rig.offer(bytes.clone());
+    rig.run_until(5_000_000, 100, both_verified);
+    assert_eq!(rig.side_b.chunks_read_back, 1);
+    assert_eq!(rig.side_b.received[&object], bytes);
 }
 
 #[test]
@@ -192,16 +200,7 @@ fn a_peer_without_the_session_secret_cannot_join() {
         support::secret(),
         SessionSecret::from_bytes([1; 32]),
     );
-    rig.add_link(USB, LaneProfile::USB_ACCESSORY, 280_000, 250);
-    rig.a
-        .attach_lane(USB, LaneProfile::USB_ACCESSORY, 0)
-        .unwrap();
-    rig.b
-        .attach_lane(USB, LaneProfile::USB_ACCESSORY, 0)
-        .unwrap();
-    let hello = rig.a.poll_transmit(USB, 0).unwrap().unwrap();
-    let mut forged = hello;
-    assert!(rig.b.receive_frame(USB, &mut forged, 0).is_err());
+    assert!(support::join(&mut rig.a, &mut rig.b, USB, LaneProfile::USB_ACCESSORY, 0).is_err());
 }
 
 #[test]

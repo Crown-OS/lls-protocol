@@ -7,9 +7,10 @@ several lanes at the same time:
 - USB, over Android Open Accessory
 - Bluetooth, over RFCOMM or L2CAP
 
-The layer carries all CrownLink traffic. This includes llts packets (control, input, audio,
-video and reliable data) and bulk objects (files, attachments, contact photos and clipboard
-images).
+CrownLink uses this layer for file transfers between connected peers that allow Files.
+The control session starts on LLTS over UDP. File bytes use authenticated ordered streams.
+The packet API also supports datagrams. The current applications keep mirror traffic on the
+original LLTS media path.
 
 The crate is sans-I/O. It does not open sockets, read files or keep a clock. The runtime gives
 it frames, time and chunk bytes. It returns frames to write, timers and events.
@@ -39,7 +40,7 @@ it frames, time and chunk bytes. It returns frames to write, timers and events.
 |---|---|
 | `wire` | Each frame starts with a 12-byte header: a 24-bit length, the kind, a 16-bit lane, the class, one reserved byte and a 32-bit sequence. The header is the AEAD associated data. `StreamFramer` cuts a byte stream into frames. Five frame kinds: Hello, Handshake (not sealed), Packet, Slice and Control. |
 | `medium` | `Medium` uses the same byte values as ffsp, and adds L2CAP. `LaneProfile` holds the delivery mode (ordered or datagram), the frame limit and the bulk and control flags. `LaneIdAllocator`: only the initiator allocates lane ids, and an id is never issued twice. |
-| `crypto` | `SessionSecret` derives one key for each lane and direction with BLAKE3 `derive_key`. An ordered lane uses an implicit nonce counter. A datagram lane sends a 32-bit sequence, extends it to 64 bits and checks it in a replay window. The hello carries the session tag in clear text, with an AEAD tag that proves the sender has the key. |
+| `crypto` | `SessionSecret` derives one key for each lane and direction with BLAKE3 `derive_key`. An ordered lane uses an implicit nonce counter. A datagram lane sends a 32-bit sequence, extends it to 64 bits and checks it in a replay window. The join proof binds both challenges to the session. See section 1.1. |
 | `route` | Gives each llts packet a lane, or two lanes. Its class sets the rule. See section 1.2. |
 | `lane` | `Outbox` keeps one queue for each class. `LaneEstimator` keeps the RTT, the delivery rate and the suspect state. |
 | `object` | The chunk layout, bitmap, offer, resume state and BLAKE3 subtree digests. |
@@ -49,13 +50,31 @@ it frames, time and chunk bytes. It returns frames to write, timers and events.
 
 ### 1.1 Lanes
 
-The first lane can be Bluetooth, USB or Wi-Fi, whichever comes up first. The initiator then
-sends `LaneInvite` for the other mediums on that lane. Each new lane starts with a hello. A lane
-does not carry traffic until its hello opens, or, on a datagram lane, until any frame opens.
+The driver exports one multipath session from the Noise split. Both peers retain the
+initiator and responder roles of the control session. Each new stream uses a fresh lane id.
+The initiator can allocate an id even when no other lane survives.
 
-When a lane goes down, the session retires its id. Its chunks go back to the other lanes, and
-the control frames that it did not write move to another lane. To reconnect a medium, invite it
-again under a new id.
+Each peer sends a 32-byte challenge. It contains the session tag, lane id, protocol version,
+role, medium, delivery mode, maximum frame length and 16 random bytes. Both ends use the smaller frame limit. Each peer proves the two challenges in
+initiator order with its directional key. The responder commits a slot only after it verifies
+the proof. Both ends derive traffic keys for this exchange. The first sealed frame is a hello.
+A datagram lane can also start with another authenticated frame if the hello was lost.
+
+When a lane goes down, the session retires its id. Other lanes take its chunks and queued
+control messages. Offers, roots and pending cancellations retry when a new lane joins.
+After 1.5 seconds without UDP, a peer requests backup on its authenticated ordered lanes.
+Each side copies sealed control packets to the lanes while UDP is silent or the other side
+has a current request. A one-byte heartbeat carries a request or an acknowledgement.
+An acknowledgement keeps the session alive without renewing the request. Requests expire
+after 1.5 seconds. UDP probes and feedback stay on UDP so lane traffic does not change
+path validation, RTT or clock estimates. Both copies of a control packet use the same replay
+check. The outage tests drop one or both directions of UDP for seven seconds and send a
+state update and a file over a Unix stream that stands in for USB. After UDP recovers, the
+tests disconnect the stream and check another update.
+
+The session keeps the transfer state in memory while the parent LLTS connection is alive.
+Stopping that connection ends the transfer. On access revocation, the runtime removes
+staged data, queues and lane keys. It retains the retired ids.
 
 ### 1.2 Traffic classes
 
@@ -66,33 +85,70 @@ again under a new id.
 | Audio | Pinned to one lane, with hysteresis: a 300 ms dwell and a margin of 25 % + 1 ms. Lanes slower than 1.25 times the class rate are not used. | Strict priority. The oldest frames are dropped. |
 | Video | Pinned, the same as audio. | After audio. Data and bulk get a turn after each 128 KiB of video. The oldest frames are dropped. |
 | Data | STTF. | Reliable. |
-| Bulk | The chunk scheduler, never `send_packet`. | Sealed slices for about 1 ms of send time (2 KiB to 64 KiB), so an urgent frame waits at most about one slice. |
+| Bulk | The chunk scheduler, never `send_packet`. | The scheduler checks urgent traffic between sealed slices. It targets 1 ms per slice. On slow links, even the usual minimum of 2 KiB can take longer. The maximum is 64 KiB. |
 
 ### 1.3 Objects
 
 - The sender offers an object (length, opaque metadata of up to 4 KiB and an optional root).
   The application on the other end accepts it, can give resume state, or declines it.
 - The chunk length is a power of two from 64 KiB to 1 MiB, and is about 1/64 of the object.
-- There is no pre-pass over the source. The first slice of each chunk carries the chunk's BLAKE3
+- The core can stream without a pre-pass. The file service hashes a private snapshot first. The first slice of each chunk carries the chunk's BLAKE3
   subtree digest. When all chunks have been read, the sender sends `ObjectRoot`. The receiver
   folds its digests and compares the result with the sender root and with the offer root, if the
   offer has one.
-- The receiver writes a verified chunk through `Output::StoreChunk`. It acknowledges the chunk
-  only after the application calls `chunk_stored`.
-- Resume state holds a bitmap and the digests. The sender loads the held chunks again to make
-  the root. If a held chunk does not match, the root does not match and the verdict fails.
+- Each send of a chunk on a lane is an attempt with its own `AttemptId`. The slice header carries
+  it, and the acknowledgement gives it back, so a late acknowledgement cannot time a newer send.
+  The writer stops an attempt that the scheduler has retired.
+- The default receiver writes a verified chunk through `Output::StoreChunk` and acknowledges it at once as
+  landed. The sender uses that acknowledgement for timing and never sends the chunk again. The
+  chunk goes into the resume bitmap and the verdict only after `chunk_stored`.
+  The file service uses `accept_for_publication`. Its disk worker handles `VerifyAndStore` and reports each chunk only after verification and a successful write. The sender still gets the landed acknowledgement at once: a copy that fails on the disk worker ends the object with `chunk_store_failed`. A verified root triggers `PublishObject`.
+  The peer gets success only after `object_published` reports a successful file sync and publication.
+  Android then copies the verified file from private storage to Downloads.
+- Receive credit: the receiver gives a window in chunks (`Tuning::receive_window_bytes`). Each
+  acknowledgement tells the sender how many chunks are not stored yet. The sender keeps
+  outstanding plus unstored chunks inside the window, so a slow disk slows the sender. The
+  receiver drops a new chunk that would go past the window.
+- A failed write (`chunk_store_failed`) or read (`chunk_load_failed`) ends the object on both ends.
+  A load that the session did not ask for, or no longer needs, is ignored. After four copies that
+  fail their digest, the receiver ends the object as `Corrupt`. With publication, the disk worker
+  checks the digest, and the first bad copy ends the object as `StorageFailed`.
+- Each acknowledgement has a sequence number, so an old storage count that crosses a newer one on
+  another lane is ignored. A receiving object that gets no slice for one second sends its credit
+  again, so a lost credit cannot stop a sender at the end of its window.
+- A slice, acknowledgement or root for an object that the other end no longer knows (for example
+  after `revoke`) is answered with a cancel, so neither end waits for ever.
+- Resume state holds a bitmap and the digests. Before the receiver announces a held chunk, it
+  reads the chunk back (`Output::ReadStoredChunk`) and checks the digest. A chunk that changed
+  on disk is sent again. The held bitmap goes in pages of 2 KiB (`ObjectHeld`). The sender loads
+  the held chunks again to make the root. If the root differs from the offer root, the sender
+  stops with `SourceChanged`.
+- The receiver allocates the bitmap and the digests only when it accepts an offer.
 
 The scheduler pulls work: a lane asks for a chunk when it has room. The rules are:
 
 - **ECF tail guard.** A slow lane takes a chunk only if it would finish that chunk before a faster
   lane could finish it after the work already on that faster lane.
 - **In-flight limit.** The limit is proportional to the lane's bandwidth, with a window of
-  150 ms + RTT. It is at least 2 chunks once the lane has a measurement.
+  150 ms + RTT. It is at least 2 chunks once the lane has a measurement. The bytes of all objects
+  on the lane count against it, in bytes and not in chunks, and each object can always keep one
+  chunk on a lane. A large object therefore cannot shut out a small one. The writer sends the
+  loaded chunk of the object with the fewest bytes left first.
+- **Delivery rate.** Samples count the bytes delivered on the lane between two acknowledgements
+  (BBR style), so batched acknowledgements do not inflate the estimate. Objects on the same lane
+  share one estimate.
+- **Timing from wire progress.** A chunk's deadline starts when its first slice goes to the
+  writer, not when the scheduler assigns it.
 - **Stall detection.** A late chunk caps the lane's estimate. The chunk goes to the front of the
-  queue (XLINK), and the lane becomes suspect (CMT-PF).
+  queue (XLINK), and the lane becomes suspect (CMT-PF). An attempt that did not start is taken
+  back and does not count against the lane. One that started stays and can still land, and the
+  chunk does not go back to that lane while it is overdue there.
+- **One rule for work.** A lane takes work only when it carries bulk, is not closing, suspect,
+  suspended or parked. Suspend gives back the attempts that did not start.
 - **Tail copies.** At the end of an object, an idle, faster lane gets a copy of a late chunk.
 - **Probe.** The marginal-contribution probe stops a lane for a short time to measure if it
-  helps. If it does not help, the probe parks the lane.
+  helps. If it does not help, the probe parks the lane. When no other lane can work, the
+  stopped lanes come back and the probe starts again.
 - **Radio groups.** Only one lane of each radio carries bulk: Wi-Fi and Wi-Fi Direct share one
   radio, and Bluetooth and 2.4 GHz Wi-Fi share another. `max_bulk_lanes` limits the number of
   bulk lanes.
@@ -104,11 +160,15 @@ The scheduler pulls work: a lane asks for a chunk when it has room. The rules ar
 `MultipathSession` uses a pull model:
 
 - **Input:** `receive_frame`, `handle_timeout`, `send_packet`, `offer_object`, `accept_object`,
-  `chunk_loaded` and `chunk_stored`.
+  `accept_for_publication`, `decline_object`, `cancel_object`, `chunk_loaded`,
+  `chunk_loaded_hashed`, `chunk_load_failed`, `chunk_stored`, `chunk_store_failed`,
+  `stored_chunk_read`, `stored_chunk_missing`, `recycle_buffer` and `object_published`.
 - **Output:** `poll_transmit(lane)` gives the next sealed frame for a lane. `poll_output` gives
-  events: `LaneHasData`, `LaneAuthenticated`, `LaneInvited`, `Packet`, `ObjectOffered`,
-  `LoadChunk`, `StoreChunk`, `ObjectProgress` and `ObjectFinished`. `next_timeout` gives the
-  time of the next timer.
+  events: `LaneHasData`, `LaneAuthenticated`, `LaneInvited`, `LaneRequested`,
+  `PeerClosingLane`, `Packet`, `ObjectOffered`, `LoadChunk`, `StoreChunk`, `VerifyAndStore`,
+  `ReadStoredChunk`, `PublishObject`, `ObjectProgress` and `ObjectFinished`.
+  `next_timeout` gives the time of the next timer. `ObjectFinished` comes once for each object,
+  except after the application cancels or declines it.
 - **Writer loop:** after `LaneHasData`, the lane writer calls `poll_transmit` until it returns
   `None`. A frame is sealed when the writer takes it, so the nonce order is always the wire
   order. The writer must keep a sealed frame that it could not write in full, and write the rest
@@ -214,29 +274,28 @@ and after the hardening fixes.
 
 ## 5. Review
 
-The crate was reviewed two times: a self-review, and a read-only review by Codex (`gpt-6.2-sol`,
-high reasoning effort). Both found the same critical defect. Codex found more problems in the
-object life cycle, in storage and in the llts-core interaction.
+The original review covered the transport and the object life cycle. Follow-up reviews
+included the platform adapters, worker queues, storage and path handling.
 
 ### 5.1 Findings and status
 
 | # | Finding | Severity | Status |
 |---|---|---|---|
 | 1 | A detached lane id could attach again, with the same key and the nonces at zero | Critical | **Fixed.** Retired ids are refused with `LaneRetired`. |
-| 2 | A hello proves the key, but not that the peer is live on this connection. A recorded hello can claim the slot on a different connection. | High | **Open.** Needs a challenge bound to the connection, and a lane secret exported from the Noise split. Retired ids reduce the window. |
-| 3 | State-changing control is sent once. It is lost with a lane or on UDP. | High | **Mostly fixed.** Control moves off a dead lane and prefers ordered lanes. The offer and the root are sent again each second. Finished objects replay their last message. Held chunks are acknowledged again. **Open:** recovery after the loss of all lanes. |
-| 4 | UDP bring-up needs the hello first, and ordinary UDP errors close the lane | High | **Fixed.** Any frame that opens authenticates a datagram lane. Replays and bad frames are dropped. **Open:** the 32-bit sequence becomes ambiguous after a gap of 2^31 frames. Rekey before that. |
-| 5 | "Verified" could describe bytes that never reached storage | High | **Partly fixed.** A chunk is acknowledged, put in the resume bitmap and used in the verdict only after `chunk_stored`. **Open:** a check that a resumed extent is still intact on disk. |
-| 6 | No pre-pass means there is no early commitment to the content. A malicious peer can make a valid root for any bytes, and a source that changes during the transfer gives a mixed but "valid" root. | High | **Open, by design.** Without a trusted root in the offer, the root proves only that the transfer is intact, not where the content came from. Stage the bytes until the verdict. Read from a snapshot. Use a trusted root with Bao proofs when the content must be used early. |
+| 2 | A hello proves the key, but not that the peer is live on this connection. A recorded hello can claim the slot on a different connection. | High | The connection challenge and export are in section 1.1. The replay test uses a recorded proof. |
+| 3 | State-changing control is sent once. It is lost with a lane or on UDP. | High | Control moves off a dead lane and prefers ordered lanes. The offer and the root are sent again each second. Finished objects replay their last message. Held chunks are acknowledged again. When the first lane comes back after the loss of all lanes, offers and roots are sent again at once. Cancellation retries until acknowledged. The session retains up to 256 pending cancellations. |
+| 4 | UDP bring-up needs the hello first, and ordinary UDP errors close the lane | High | **Fixed.** Any frame that opens authenticates a datagram lane. Replays and bad frames are dropped. The sender stops a datagram lane at 2^31 frames. Connect a fresh lane to continue. |
+| 5 | "Verified" could describe bytes that never reached storage | High | **Fixed.** A chunk goes in the resume bitmap and the verdict only after `chunk_stored`. A failed write ends the object. Resumed chunks are read back and checked before they are announced. |
+| 6 | No pre-pass means there is no early commitment to the content. A malicious peer can make a valid root for any bytes, and a source that changes during the transfer gives a mixed but "valid" root. | High | **Partly fixed.** If the offer has a root and the source no longer matches it, the sender stops with `SourceChanged`. Loads are limited and checked for length, and stale loads are ignored. **Open, by design:** without a trusted root in the offer, the root proves only that the transfer is intact. The runtime stages the bytes until the verdict and reads from a snapshot. |
 | 7 | Object ids collide between the two directions. Messages are accepted in the wrong phase. | High | **Fixed.** Role-scoped ids: initiator odd, responder even. Wrong-phase verdicts, accepts and roots are ignored. |
-| 8 | A small offer can make the receiver allocate a very large amount of memory | High | **Mostly fixed.** At most 2^22 chunks, 256 pending offers and one partial copy for each lane. **Open:** receive credit and budgets for each lane outbox. |
-| 9 | llts-core sees one path. Several lanes make it reset path state, mix delays and mistake reordering for loss. | High | **Open.** See section 5.2. |
-| 10 | The route size check did not count the AEAD tag | Medium | **Fixed.** Routes use `sealed_len`. **Open:** held control is not checked for size when it drains. Large resume bitmaps need paging. |
-| 11 | Suspend, close and stall use different rules for which lanes can take work | Medium | **Open.** |
-| 12 | The scheduler can retire an attempt that the writer still sends. A bad copy dropped good copies. | Medium | **Partly fixed.** A bad copy no longer drops the other copies. **Open:** attempt ids, and timing from wire progress. |
+| 8 | A small offer can make the receiver allocate a very large amount of memory | High | **Mostly fixed.** At most 2^22 chunks, 256 pending offers and one partial copy for each lane. An offer allocates no bitmap or digests until it is accepted. Receive credit limits the chunks that wait for storage. The file runtime caps each peer at eight files per direction and each incoming file at 262144 chunks. It reserves space before acceptance. |
+| 9 | llts-core sees one path. Several lanes make it reset path state, mix delays and mistake reordering for loss. | High | Independent path state is available in llts-core. See section 5.2. |
+| 10 | The route size check did not count the AEAD tag | Medium | **Fixed.** Routes use `sealed_len`. Held control is checked for size. Resume bitmaps go in 2 KiB pages, and empty pages are not sent. |
+| 11 | Suspend, close and stall use different rules for which lanes can take work | Medium | **Fixed.** One sync from the lane slots, and one `takes_work` rule in the scheduler. |
+| 12 | The scheduler can retire an attempt that the writer still sends. A bad copy dropped good copies. | Medium | **Fixed.** Attempt ids on the wire and in acknowledgements. The writer stops a retired attempt. Deadlines start at the first slice. |
 | 13 | `send_packet(Bulk)` was accepted but never sent | Medium | **Fixed.** It returns `BulkNeedsObject`. |
-| 14 | The slice target is an estimate. The in-flight limit is for each object, not for each lane. | Medium | **Open.** |
-| 15 | Copies and hashing on the session thread. The root check was quadratic. | Medium | **Partly fixed.** A missing-digest counter replaces the scan. **Open:** buffer pools and hashing on worker threads. |
+| 14 | The slice target is an estimate. The in-flight limit is for each object, not for each lane. | Medium | **Mostly fixed.** The in-flight limit counts all objects on a lane, and objects share the lane estimate. The 1 ms target does not bound delays from changes in link speed or blocked writes. Measure input delay during bulk transfers on each medium. |
+| 15 | Copies and hashing on the session thread. The root check was quadratic. | Medium | A missing-digest counter replaces the scan. Chunks load as `Arc<[u8]>` with no copy, the runtime can give the digest (`chunk_loaded_hashed`), and stored buffers come back through `recycle_buffer`. The file service verifies incoming chunks on its disk worker. |
 | 16 | The counter was checked after sealing. Object ids could wrap. | Low | **Fixed.** |
 
 New regression tests are in `tests/recovery.rs`:
@@ -249,61 +308,122 @@ New regression tests are in `tests/recovery.rs`:
 - Bulk packets are refused.
 - A datagram lane survives a lost hello, a replayed frame and a forged frame.
 
-The rig does not test these yet:
+`tests/objects.rs` covers the object life cycle: the receive window with a slow disk, failed
+writes and reads, a source that differs from its offer root, stale loads, an empty object,
+several objects on one lane, a credit lost with the last lane, a verdict that comes before the
+sender heard the accept, and an object that the receiver forgot.
 
-- Short writes and `WouldBlock` after sealing
-- UDP loss and reordering
-- A failed write to storage
-- A source that changes between two loads
-- Real llts video and feedback over lanes with different speeds
+The stream tests in `llts-node` use short reads, short writes, `WouldBlock`, TCP and Unix
+sockets. One test removes the second stream during a 16 MiB transfer and checks both the
+received bytes and the existing file with the same name. The Android Rust tests pair two
+host runtimes, send files in both directions and revoke and restore file access.
 
-### 5.2 llts-core and several lanes
+### 5.2 Media
 
-`llts-core` has one congestion controller, one pacer and one `PathManager`, with one active
-path. If the adapter gives each lane its own `PathId`, normal arrivals on USB and Wi-Fi start
-path validation, and a switch resets the congestion state. If all lanes share one `PathId`, the
-controller mixes delays and losses from different lanes. The pacer also stamps the departure
-time before the multipath queue.
+`PeerSession` defaults to one path. With `set_max_paths`, it tracks validation, feedback,
+loss, pacing and congestion for each path. Use `assign_stream` to move a stream between
+validated paths. The handoff delays early arrivals from the faster path. Use `path_metrics`
+to inspect the queue and delivery rate.
 
-Plan:
-
-1. First, keep paced llts traffic (video, audio and its feedback and probes) on one selected
-   lane. Stripe only bulk. Input copies stay small and are not paced.
-2. Share one budget where llts and bulk use the same radio.
-3. Before llts uses several lanes at once, add to `llts-core`: departure and arrival times for
-   each lane, feedback for each lane, pacing and a congestion budget for each lane, validation
-   and clock probes on the same lane, and stream handoff that allows reordering.
+Mirror video, audio and feedback stay on the primary LLTS transport in the applications.
+The file worker leaves Wi-Fi bulk traffic uncapped while the media path is clear.
+During congestion it halves the measured file rate, then halves the limit every 100 ms
+to a floor of 1024 kbit/s. It raises the limit in steps when the queue clears. Control
+and input can still leave before the next bulk deadline. USB has a separate budget.
+Android uses the single bulk lane policy if system power saving is on at runtime start.
+Measure playback and transfer rates together on the target hardware before enabling a
+different routing policy.
 
 ## 6. Integration
 
-### crownlink-linux
+The LLTS file listener uses TCP on the same numeric port as LLTS UDP. Permit both
+protocols on the test network. The initiator dials the responder. The worker accepts
+additional USB and Bluetooth streams. Each writer retains partial ciphertext until
+the socket accepts it. The Linux and Android send paths use FFSP when an authenticated
+lane is unavailable. Linux publishes files to `$XDG_DOWNLOAD_DIR/CrownLink` or `~/Downloads/CrownLink`.
+The IPC service keeps the last 128 transfer updates by transfer id. Use
+`cancel_file(id, transfer)` to cancel an incoming or outgoing LLTS transfer. On Android,
+select Cancel in the Files or Send card. Local transfer ids distinguish concurrent sends
+of the same file. Android saves verified
+files under `filesDir/llts/received` and copies them to `Download/CrownLink`. The service
+retries unpublished files on startup. Neither receiver replaces an existing file.
 
-Today `features/files.rs` starts `fileshare-linux --mediums wifi send` as a child process. The
-plan:
+The device announces a change to Files access over the paired control session. Both ends
+stop pending transfers. The receiver keeps cancellation replies so an old offer cannot
+restart a transfer after access returns. A separate worker syncs verified bytes before
+publication. A cancellation before the final rename claim prevents publication. A worker
+that has claimed the rename reports its result even if access changes.
 
-1. Give `llts-node` a lane runtime: one Tokio task for each lane, which reads into
-   `receive_frame` and writes from `poll_transmit`. Write a sealed frame across readiness events,
-   and set `TCP_NOTSENT_LOWAT`.
-2. Get the session secret from the Noise handshake split, with a domain label for multipath.
-   Do not use the long-lived link secret.
-3. Send the files feature through `offer_object`. Write chunks into a staging file, call
-   `chunk_stored` after each write, and publish the file only after `ObjectFinished(Verified)`.
-4. Move clipboard images, message attachments and contact photos to objects.
-5. Keep mirror video on one lane, as described in section 5.2.
+The receiver reserves space before it accepts an offer. It leaves 256 MiB free.
+If the file system cannot preallocate blocks, workers in the same process count pending
+files against the free space until they close. Each incoming transfer locks its staging
+file. When a peer worker starts, it can remove unlocked `.llts-<16 hex digits>.part`
+files older than one hour. It only removes private, single-link regular files owned by
+the current user. A process restart ends active transfers. Start the transfer again.
 
-### llts-android
+On Linux, start the daemon with the selected environment variables. The native bridges
+require exactly one connected phone or tablet that allows Files.
 
-1. Add the lane runtime on the JNI side: AOA through `UsbAccessory` file descriptors, RFCOMM
-   through `BluetoothSocket`, and Wi-Fi through sockets.
-2. Use the same `bring_up_order`: the first lane that comes up carries the invites.
+- Set `CROWNLINK_USB=1` to enable Android Open Accessory. This can switch the phone's USB
+  mode. Accept the accessory prompt on the phone.
+- Set `CROWNLINK_BLUETOOTH` to the bonded phone's Bluetooth address for RFCOMM.
+  Grant the Android app permission to connect to nearby devices.
+- To use LE L2CAP, set `CROWNLINK_L2CAP=1`. The computer gets the address from the
+  latest linked BLE beacon for the paired phone. BlueZ supplies the address type.
+  This mode ignores the Classic Bluetooth address. Permit Nearby devices on the phone. The phone advertises a connectable beacon while the listener is open. The
+  listener sends its dynamic PSM over an authenticated file lane every two seconds.
+  Open Wi-Fi or USB first. The computer discards the PSM after eight seconds without
+  an update. LLTS authenticates and encrypts the new channel before use.
 
-## 7. Next steps
+For phone testing, build both apps from the same checkout. Run `just android-symbols`
+with the Android NDK configured. Include the FFSP JNI library for the fallback.
+Check the lane reports, compare hashes in both directions, remove and reconnect one
+medium at a time, and confirm that access revocation stops an active transfer.
+Tests on simulated lanes and loopback sockets do not measure hardware throughput.
 
-1. Connection-bound lane authentication (finding 2), with a lane secret exported from Noise.
-2. Recovery after the loss of all lanes: the first new lane brings back control.
-3. Budgets for each lane outbox and for receive credit (findings 8 and 14).
-4. Attempt ids in the scheduler, and timing from wire progress (finding 12).
-5. One rule for the lanes that can take work (finding 11).
-6. A rig with loss, reordering, short writes and storage failures.
-7. Buffer pools, and hashing on worker threads.
-8. The lane runtime in `llts-node` and the files feature in crownlink-linux.
+### 6.1 Phone test sequence
+
+1. Install matching builds. Pair on Wi-Fi and enable Files on both devices. Keep USB
+   accessory mode off for the first run. Use a disposable test file with a known
+   SHA-256 digest. Record its size and hash before sending.
+2. Send the file in each direction. Check the downloaded copy, its size and its digest.
+   Send it again with the same name. Both copies must exist. Check for a Wi-Fi lane
+   in the reports. An FFSP transfer does not count as an LLTS test.
+3. Enable one additional medium. Use a USB data cable for AOA. Run RFCOMM and LE
+   L2CAP in separate tests. On Linux, set `CROWNLINK_LOG=info,crownlink_linux::peer=debug`.
+   Android writes lane reports to the `llts` log tag. Check for the medium in a report
+   after authentication. Compare the per-lane byte counts before and after the send.
+4. During a large transfer, remove the fastest link. Confirm that the transfer finishes
+   without another offer. Repeat with Wi-Fi off for at least seven seconds while USB
+   stays up. Restore Wi-Fi and remove USB. Check a new transfer and a device state update.
+5. Cancel a send. Cancel a receive. Then disable Files during a transfer. Check that
+   both sides stop and no partial file appears in Downloads. Enable Files again and
+   repeat the same transfer. Expect one complete file.
+6. Run a mirror and a file transfer together. Compare visible playback, input delay,
+   dropped frames and file throughput with the single-medium run. Record the phone model,
+   Android version, power saving mode and each active medium with the measurements.
+
+### 6.2 Phone test results, 2026-12-21
+
+A POCO X6 5G with Android 16 and a Linux laptop ran matching LLTS builds.
+The test app used a separate package and the desktop daemon used a private store.
+The phone accepted the desktop QR invitation through the test harness.
+The tests compared SHA-256 digests of the source and the published copy.
+
+| Test | Observed result |
+| --- | --- |
+| Wi-Fi | The 8 MiB download and 2 MiB upload matched. |
+| Wi-Fi and Android Open Accessory | The 32 MiB download and 8 MiB upload matched. |
+| Loss of Wi-Fi | The phone disabled Wi-Fi for 10 seconds during a 96 MiB download. The transfer continued over USB with the same transfer ID. The digest matched. Wi-Fi joined again. |
+| LE L2CAP | A test daemon removed the TCP file lane after LE authentication. A 1 MiB download and a 256 KiB upload completed over LE alone with matching digests. |
+| Wi-Fi, USB and LE L2CAP | All three byte counts increased during a 32 MiB download with a nested desktop mirror. The digest matched. Android reported rendered frames. |
+| Wi-Fi and bonded RFCOMM | Both lanes carried data in both directions. The 8 MiB download and 2 MiB upload matched. |
+| Wi-Fi, USB and bonded RFCOMM | The phone received 32 MiB and sent 8 MiB concurrently. All three byte counts increased in both directions. Both digests matched. |
+| Cancellation and file access | Cancelling on the receiver and disabling Files during a separate transfer removed the staging files. A repeated name produced a separate complete copy. |
+
+Before the LE change, the channel stalled after about 32 KiB in a download.
+The desktop now limits each LE service data unit to 240 bytes in both directions.
+A Bluetooth connection can need several retries after the phone restarts its listener.
+The regular desktop capture returned `RenderFailed` once. The nested compositor test
+used the AMD GPU. It does not verify capture on the regular desktop.
+These tests did not measure sustained throughput or exercise a physical cable pull.

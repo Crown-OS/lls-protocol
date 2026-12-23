@@ -8,8 +8,8 @@ use crate::session::incoming::IncomingObject;
 use crate::session::{MultipathSession, ObjectDirection, ObjectOutcome, Output};
 use crate::wire::{FrameKind, LaneId};
 
-/// The most objects this end holds before it answers their offers, so a peer cannot fill
-/// memory with offers.
+/// The most incoming objects this end holds, offered or accepted. Past this, offers are
+/// declined, so a peer cannot fill memory with them.
 const MAX_PENDING_OFFERS: usize = 256;
 /// How many finished incoming objects keep their last message, to send again on request.
 const FINISHED_MEMORY: usize = 256;
@@ -24,22 +24,53 @@ impl MultipathSession {
     ) -> Result<(), MultipathError> {
         let bytes = message.to_bytes()?;
         let frame = OutgoingFrame::new(FrameKind::Control, TrafficClass::Control, &bytes);
-        let mut views = self.lane_views(TrafficClass::Control);
-        // This layer's control has no retransmission of its own for most messages, so an
-        // ordered lane, which cannot lose a frame, wins over a faster datagram lane.
-        if views.iter().any(|view| view.profile.is_ordered()) {
-            views.retain(|view| view.profile.is_ordered());
+        if frame.sealed_len() > crate::medium::MAX_STREAM_FRAME_LEN {
+            return Err(MultipathError::FrameTooLong {
+                len: frame.sealed_len(),
+                max: crate::medium::MAX_STREAM_FRAME_LEN,
+            });
         }
-        match self.router.route(
+        if let Some(lane) = self.control_lane(&frame, now_micros) {
+            self.enqueue(lane, frame);
+        } else if !self.held_control.contains(&frame) {
+            if self.held_bytes.saturating_add(frame.len()) > 4 * 1024 * 1024
+                || self.held_control.len() >= 4096
+            {
+                return Err(MultipathError::Backpressure);
+            }
+            self.held_bytes += frame.len();
+            self.held_control.push_back(frame);
+        }
+        Ok(())
+    }
+
+    fn control_lane(&mut self, frame: &OutgoingFrame, now_micros: u64) -> Option<LaneId> {
+        let mut views = self.lane_views(TrafficClass::Control);
+        views.retain(|v| v.profile.carries_control() && self.has_room(v.lane, frame));
+        if views.iter().any(|v| v.profile.is_ordered()) {
+            views.retain(|v| v.profile.is_ordered());
+        }
+        let (Route::One(lane) | Route::Two(lane, _)) = self.router.route(
             TrafficClass::Control,
             frame.sealed_len(),
             &views,
             now_micros,
-        ) {
-            Some(Route::One(lane) | Route::Two(lane, _)) => self.enqueue(lane, frame),
-            None => self.held_control.push_back(bytes),
+        )?;
+        Some(lane)
+    }
+
+    pub(super) fn drain_held(&mut self, now_micros: u64) {
+        for _ in 0..self.held_control.len() {
+            let Some(frame) = self.held_control.pop_front() else {
+                break;
+            };
+            if let Some(lane) = self.control_lane(&frame, now_micros) {
+                self.held_bytes -= frame.len();
+                self.enqueue(lane, frame);
+            } else {
+                self.held_control.push_back(frame);
+            }
         }
-        Ok(())
     }
 
     pub(super) fn on_control(
@@ -56,6 +87,9 @@ impl MultipathSession {
             } => {
                 if self.role == Role::Initiator {
                     return Err(MultipathError::NotInitiator);
+                }
+                if self.allocator.was_issued(invited) {
+                    return Ok(());
                 }
                 self.allocator.adopt(invited)?;
                 self.outputs.push_back(Output::LaneInvited {
@@ -79,8 +113,13 @@ impl MultipathSession {
             }
             ControlMessage::Pong { nonce } => self.on_pong(lane, nonce, now_micros),
             ControlMessage::ObjectOffer(offer) => self.on_offer(offer, now_micros)?,
-            ControlMessage::ObjectAccept { object, held } => {
-                self.on_accept(object, held.as_deref(), now_micros)?;
+            ControlMessage::ObjectAccept {
+                object,
+                window_chunks,
+                held_pages,
+            } => self.on_accept(object, window_chunks, held_pages, now_micros)?,
+            ControlMessage::ObjectHeld { object, page, bits } => {
+                self.on_held_page(object, page, &bits, now_micros)?;
             }
             ControlMessage::ObjectDecline { object, reason } => {
                 if self.outgoing.remove(&object).is_some() {
@@ -92,23 +131,45 @@ impl MultipathSession {
                 }
             }
             ControlMessage::ObjectCancel { object, reason } => {
-                if self.outgoing.remove(&object).is_some() {
-                    self.finish(
-                        object,
-                        ObjectDirection::Outgoing,
-                        ObjectOutcome::Cancelled(reason),
-                    );
+                let direction = if object.is_initiators() == (self.role == Role::Initiator) {
+                    ObjectDirection::Outgoing
+                } else {
+                    ObjectDirection::Incoming
+                };
+                let mut announced = match direction {
+                    ObjectDirection::Outgoing => self.outgoing.remove(&object).is_some(),
+                    ObjectDirection::Incoming => self.forget_incoming(object),
+                };
+                let ack = ControlMessage::ObjectCancelAck { object };
+                if direction == ObjectDirection::Incoming {
+                    // The cancellation may cross the original offer on a faster lane.
+                    if !self.finished_incoming.contains_key(&object) {
+                        self.remember_finished(object, ack.clone());
+                    }
+                    self.outputs.retain(|event| match event {
+                        Output::PublishObject(id) if *id == object => false,
+                        Output::ObjectOffered(offer) if offer.object == object => {
+                            announced = false;
+                            false
+                        }
+                        _ => true,
+                    });
                 }
-                if self.incoming.remove(&object).is_some() {
-                    self.finish(
-                        object,
-                        ObjectDirection::Incoming,
-                        ObjectOutcome::Cancelled(reason),
-                    );
+                if announced {
+                    self.finish(object, direction, ObjectOutcome::Cancelled(reason));
                 }
+                self.send_control_or_later(&ack, now_micros)?;
             }
-            ControlMessage::ObjectAck { object, deliveries } => {
-                self.on_ack(object, &deliveries, now_micros)?;
+            ControlMessage::ObjectCancelAck { object } => {
+                self.cancellations.remove(&object);
+            }
+            ControlMessage::ObjectAck {
+                object,
+                sequence,
+                deliveries,
+                unstored_chunks,
+            } => {
+                self.on_ack(object, sequence, &deliveries, unstored_chunks, now_micros)?;
             }
             ControlMessage::ObjectRoot { object, root } => {
                 if !self.replay_finished(object, now_micros)? {
@@ -126,9 +187,8 @@ impl MultipathSession {
             return Ok(());
         }
         if let Some(incoming) = self.incoming.get(&object) {
-            if incoming.accepted {
-                let held = Some(incoming.bitmap.to_bytes());
-                self.send_control(&ControlMessage::ObjectAccept { object, held }, now_micros)?;
+            if incoming.is_receiving() {
+                self.announce_accept(object, now_micros)?;
             }
             return Ok(());
         }
@@ -138,7 +198,7 @@ impl MultipathSession {
         }
         if self.incoming.len() >= MAX_PENDING_OFFERS {
             let reason = EndReason::Declined;
-            return self.send_control(
+            return self.send_control_or_later(
                 &ControlMessage::ObjectDecline { object, reason },
                 now_micros,
             );
@@ -160,7 +220,7 @@ impl MultipathSession {
         let Some(message) = self.finished_incoming.get(&object).cloned() else {
             return Ok(false);
         };
-        self.send_control(&message, now_micros)?;
+        self.send_control_or_later(&message, now_micros)?;
         Ok(true)
     }
 
@@ -171,3 +231,6 @@ impl MultipathSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

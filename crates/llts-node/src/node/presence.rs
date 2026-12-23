@@ -10,6 +10,15 @@ use crate::output::AppEvent;
 use crate::peer::LinkState;
 
 impl Node {
+    /// Resolve a rotating linked beacon before using its radio address.
+    /// The lane handshake still authenticates the device.
+    pub fn advertised_peer(&mut self, beacon: &Beacon) -> Option<llts_signaling::device::DeviceId> {
+        match beacon {
+            Beacon::Linked(advertisement) => self.discovery.resolve(advertisement, &self.peers),
+            Beacon::Pairing(_) => None,
+        }
+    }
+
     pub(super) fn on_presence(&mut self, presence: Presence<'_>) {
         match presence {
             Presence::Seen {

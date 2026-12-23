@@ -39,6 +39,9 @@ pub enum Action {
     /// Nothing authenticated has arrived for [`super::Liveness::DEAD_AFTER`].
     PeerDead,
     /// Traffic moved to a newly validated path; the congestion estimate restarted with it.
+    ///
+    /// In a multipath session this names the new active path, which keeps the estimate it
+    /// already had as a secondary path.
     PathChanged(PathId),
     /// Wake the session no later than this.
     ArmTimer(Instant),

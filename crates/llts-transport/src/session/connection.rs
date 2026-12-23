@@ -68,6 +68,7 @@ pub(crate) struct Connection {
     pub(crate) local_tag: SessionTag,
     pub(crate) keys: SessionKeys,
     pub(crate) core: PeerSession,
+    pub(super) backup: Option<super::backup::Backup>,
     pub(crate) commitment: Commitment,
     /// Nearby pairing that the user has not confirmed yet.
     pub(crate) awaiting_confirmation: bool,
@@ -99,6 +100,7 @@ impl Connection {
             local_tag,
             keys,
             core,
+            backup: None,
             commitment,
             awaiting_confirmation: false,
             resend: None,

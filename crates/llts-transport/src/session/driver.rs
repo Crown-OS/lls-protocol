@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::time::{Duration, Instant as WallClock, SystemTime, UNIX_EPOCH};
 
 use llts_core::buffer::{BufferPool, Datagram};
@@ -185,6 +185,58 @@ impl<T: TrustStore> Driver<T> {
             .connections
             .get(self.state.committed_index(peer)?)?;
         connection.address_of(connection.core.active_path())
+    }
+
+    /// Use the same clock as the pacer when sampling the active radio.
+    pub fn active_path_metrics(&self, peer: &StaticKey) -> Option<llts_core::session::PathMetrics> {
+        let core = &self
+            .state
+            .connections
+            .get(self.state.committed_index(peer)?)?
+            .core;
+        core.path_metrics(core.active_path(), self.state.now())
+    }
+
+    /// The returned local socket belongs only to this committed connection. A reconnect
+    /// discards the old socket along with its packet keys.
+    pub fn control_backup(
+        &mut self,
+        peer: &StaticKey,
+    ) -> std::io::Result<std::os::unix::net::UnixDatagram> {
+        let now = self.state.now();
+        let connection = self
+            .state
+            .committed_mut(peer)
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        let (backup, socket) = super::backup::Backup::new(now)?;
+        connection.backup = Some(backup);
+        Ok(socket)
+    }
+
+    /// Include these descriptors in the same read wait as the UDP socket.
+    pub fn backup_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.state.connections.iter().filter_map(|connection| {
+            connection
+                .backup
+                .as_ref()
+                .map(|backup| backup.socket.as_fd())
+        })
+    }
+
+    /// Takes the lane keys once, after pairing confirmation. A new Noise exchange
+    /// creates a new namespace for lane and object identifiers.
+    pub fn take_multipath(
+        &mut self,
+        peer: &StaticKey,
+        tuning: llts_multipath::session::Tuning,
+    ) -> Option<llts_multipath::session::MultipathSession> {
+        use llts_multipath::session::{MultipathSession, SessionConfig};
+        let (role, secret) = self.state.committed_mut(peer)?.keys.multipath.take()?;
+        Some(MultipathSession::new(SessionConfig {
+            role,
+            secret,
+            tuning,
+        }))
     }
 
     /// The session with `peer`, for opening streams or reading its state.
@@ -425,7 +477,7 @@ impl<T: TrustStore> Driver<T> {
     pub fn wait(&mut self, limit: Duration) -> Result<(), TransportError> {
         let timeout = self.next_timeout().map_or(limit, |next| next.min(limit));
         if !timeout.is_zero() {
-            self.socket.wait_readable(Some(timeout))?;
+            self.socket.wait_with_backups(self.backup_fds(), timeout)?;
         }
         self.poll()
     }
@@ -606,6 +658,9 @@ impl<T: TrustStore> DriverState<T> {
             return;
         };
         connection.resend = None;
+        if let Some(backup) = &mut connection.backup {
+            backup.received_udp(now);
+        }
         let path = connection.path_for(from);
         let _ = connection.core.handle(
             now,
@@ -1051,6 +1106,7 @@ impl<T: TrustStore> DriverState<T> {
                     });
                 }
                 if connection.commitment == Commitment::Committed {
+                    connection.drain_backup(now);
                     connection.core.poll(now)?;
                 }
             }
@@ -1080,6 +1136,9 @@ impl<T: TrustStore> DriverState<T> {
                         now,
                     )?;
                     datagram.set_sealed_len(sealed.len)?;
+                    if let Some(backup) = &connection.backup {
+                        backup.forward(header.kind, datagram.bytes(), now);
+                    }
                     self.outbox.push(Outbound::Sealed { datagram, to, tos });
                 }
                 Action::ArmTimer(_) => {}

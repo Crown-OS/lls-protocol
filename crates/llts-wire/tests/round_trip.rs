@@ -257,7 +257,9 @@ fn feedback_entries_round_trip_in_order() {
         vec![0u8; FeedbackReport::PREFIX_LEN + entries.len() * FeedbackEntry::ENCODED_LEN];
     FeedbackReport::write_prefix(&mut body, 42).unwrap();
     for (slot, entry) in body[FeedbackReport::PREFIX_LEN..]
-        .chunks_exact_mut(FeedbackEntry::ENCODED_LEN)
+        .as_chunks_mut::<{ FeedbackEntry::ENCODED_LEN }>()
+        .0
+        .iter_mut()
         .zip(entries)
     {
         FeedbackReport::write_entry(slot, entry).unwrap();
@@ -305,7 +307,12 @@ fn nack_ranges_round_trip() {
         },
     ];
     let mut body = vec![0u8; ranges.len() * MissingRange::ENCODED_LEN];
-    for (slot, range) in body.chunks_exact_mut(MissingRange::ENCODED_LEN).zip(ranges) {
+    for (slot, range) in body
+        .as_chunks_mut::<{ MissingRange::ENCODED_LEN }>()
+        .0
+        .iter_mut()
+        .zip(ranges)
+    {
         NackRequest::write_range(slot, range).unwrap();
     }
 

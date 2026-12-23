@@ -17,6 +17,10 @@ pub struct Tuning {
     /// How much sending time one bulk slice may take on its lane. Urgent frames wait behind at
     /// most one slice, so this bounds the latency bulk adds to input and control.
     pub slice_target_micros: u64,
+    /// The receive credit for each incoming object: bytes the sender may have sent and not yet
+    /// had acknowledged. Verified chunks wait in memory until storage reports them written, so
+    /// this bounds that memory, for each object this end accepts.
+    pub receive_window_bytes: u64,
 }
 
 impl Tuning {
@@ -29,6 +33,7 @@ impl Tuning {
         ack_delay_micros: 2_000,
         ack_batch: 32,
         slice_target_micros: 1_000,
+        receive_window_bytes: 32 * 1024 * 1024,
     };
 
     pub const ON_BATTERY: Self = Self {

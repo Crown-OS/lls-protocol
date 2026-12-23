@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::lane::LaneEstimator;
 use crate::medium::{LaneProfile, RadioGroup};
-use crate::object::{ChunkBitmap, ChunkLayout};
+use crate::object::{AttemptId, ChunkBitmap, ChunkLayout};
 use crate::schedule::LaneLoad;
-use crate::util::rate::bytes_in;
+use crate::schedule::delivery_counter::{DeliveryCounter, DeliveryMark};
+use crate::schedule::lane_state::LaneState;
 use crate::wire::LaneId;
 
 /// One chunk handed to one lane.
@@ -12,6 +13,7 @@ use crate::wire::LaneId;
 pub struct Assignment {
     pub index: u32,
     pub lane: LaneId,
+    pub attempt: AttemptId,
     pub len: u32,
     /// A second copy of a tail chunk, so one slow lane cannot decide when the object ends.
     pub duplicate: bool,
@@ -33,91 +35,23 @@ pub struct LaneStats {
     pub parked: bool,
 }
 
+/// A lane's delivery estimate, shared between the objects that use the lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneEstimate {
+    pub estimator: LaneEstimator,
+    pub delivery: DeliveryCounter,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct InFlight {
+    attempt: AttemptId,
     assigned_at_micros: u64,
+    /// When the lane's writer sealed the first slice. Before that, the chunk waits in this end's
+    /// queue and the lane has not touched it.
+    started_at_micros: Option<u64>,
+    mark: Option<DeliveryMark>,
     deadline_micros: u64,
     len: u32,
-    queued_ahead_bytes: u64,
-}
-
-#[derive(Debug)]
-struct LaneState {
-    radio_group: RadioGroup,
-    estimator: LaneEstimator,
-    queued_bytes: u64,
-    ahead_bytes: u64,
-    inflight_chunks: u32,
-    /// When the lane last finished a chunk, so the next one is charged only for its own sending
-    /// time, not the time it waited behind its predecessors.
-    idle_since_micros: u64,
-    delivered_bytes: u64,
-    delivered_chunks: u32,
-    duplicate_wins: u32,
-    stalls: u32,
-    /// Missed a deadline, and nothing has arrived from it since. A suspect lane takes no new
-    /// work until it proves it is alive (CMT-PF, Natarajan et al. 2009).
-    suspect: bool,
-    suspended: bool,
-    parked: bool,
-}
-
-impl LaneState {
-    const fn new(profile: &LaneProfile) -> Self {
-        Self {
-            radio_group: profile.radio_group,
-            estimator: LaneEstimator::from_profile(profile),
-            queued_bytes: 0,
-            ahead_bytes: 0,
-            inflight_chunks: 0,
-            idle_since_micros: 0,
-            delivered_bytes: 0,
-            delivered_chunks: 0,
-            duplicate_wins: 0,
-            stalls: 0,
-            suspect: false,
-            suspended: false,
-            parked: false,
-        }
-    }
-
-    const fn is_working(&self) -> bool {
-        !self.suspended && !self.parked
-    }
-
-    const fn load(&self, lane: LaneId) -> LaneLoad {
-        LaneLoad {
-            lane,
-            queued_bytes: self.queued_bytes,
-            ahead_bytes: self.ahead_bytes,
-            estimator: self.estimator,
-        }
-    }
-
-    fn observe_service(&mut self, assigned_at_micros: u64, now_micros: u64, len: u32) {
-        let began = assigned_at_micros.max(self.idle_since_micros);
-        self.estimator
-            .observe_delivery(u64::from(len), now_micros.saturating_sub(began));
-        self.idle_since_micros = now_micros;
-        self.suspect = false;
-    }
-
-    /// How many chunks this lane may hold at once.
-    ///
-    /// Enough to cover what the lane sends in [`ChunkScheduler::QUEUE_TARGET_MICROS`] plus a
-    /// round trip, so it never idles waiting for an acknowledgement, and never less than two
-    /// once measured, for the same reason. An unmeasured lane holds one: queueing on a wrong
-    /// hint is what stalls.
-    fn inflight_limit(&self, chunk_len: u32, ceiling: u32) -> u32 {
-        if !self.estimator.is_measured() {
-            return 1;
-        }
-        let window = ChunkScheduler::QUEUE_TARGET_MICROS
-            .saturating_add(u64::from(self.estimator.rtt_micros()));
-        let bytes = bytes_in(self.estimator.bandwidth_kbps(), window);
-        let earned = u32::try_from(bytes.div_ceil(u64::from(chunk_len.max(1)))).unwrap_or(u32::MAX);
-        earned.clamp(2, ceiling.max(2))
-    }
 }
 
 /// Decides which chunk of one object goes down which lane.
@@ -130,17 +64,28 @@ impl LaneState {
 /// would deliver it before the fastest lane could send everything still unassigned
 /// (earliest-completion-first, Lim et al. 2017). A slow lane therefore helps in the middle of an
 /// object and goes quiet at its end.
+///
+/// Memory stays bounded: at most `window_chunks` distinct chunks are out at once, which is the
+/// receive credit the receiver gave, and each lane holds at most its in-flight limit, counted
+/// over every object on the lane.
 #[derive(Debug)]
 pub struct ChunkScheduler {
     layout: ChunkLayout,
     bitmap: ChunkBitmap,
     lanes: BTreeMap<LaneId, LaneState>,
     inflight: BTreeMap<(u32, LaneId), InFlight>,
-    /// Stalled chunks whose lane may still deliver them; a late acknowledgement is the only
-    /// measurement that can restore an estimate the stall lowered.
+    /// Started copies whose lane missed the deadline. The writer may still finish them, and a
+    /// late acknowledgement is the only measurement that can restore an estimate the stall
+    /// lowered.
     overdue: BTreeMap<(u32, LaneId), InFlight>,
     pending: VecDeque<u32>,
     next_unsent: u32,
+    next_attempt: AttemptId,
+    /// Chunks taken from `next_unsent` that have not arrived yet.
+    outstanding_chunks: u32,
+    /// Chunks that arrived and wait for the receiver's storage, as the receiver last said.
+    unstored_chunks: u32,
+    window_chunks: u32,
     delivered_bytes: u64,
     max_inflight_per_lane: u32,
     max_bulk_lanes: usize,
@@ -172,16 +117,27 @@ impl ChunkScheduler {
             overdue: BTreeMap::new(),
             pending: VecDeque::new(),
             next_unsent: 0,
+            next_attempt: AttemptId::new(1),
+            outstanding_chunks: 0,
+            unstored_chunks: 0,
+            window_chunks: u32::MAX,
             delivered_bytes,
             max_inflight_per_lane: Self::DEFAULT_MAX_INFLIGHT_PER_LANE,
             max_bulk_lanes: usize::MAX,
         }
     }
 
-    pub fn add_lane(&mut self, lane: LaneId, profile: &LaneProfile) {
-        self.lanes
-            .entry(lane)
-            .or_insert_with(|| LaneState::new(profile));
+    /// Adds a lane. Returns `false` if the lane was already known.
+    pub fn add_lane(&mut self, lane: LaneId, profile: &LaneProfile) -> bool {
+        if self.lanes.contains_key(&lane) {
+            return false;
+        }
+        self.lanes.insert(lane, LaneState::new(profile));
+        true
+    }
+
+    pub fn lanes(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.lanes.keys().copied()
     }
 
     pub fn set_max_inflight_per_lane(&mut self, limit: u32) {
@@ -193,10 +149,59 @@ impl ChunkScheduler {
         self.max_bulk_lanes = limit.max(1);
     }
 
-    /// Tells the scheduler how many bytes of more urgent traffic wait on a lane.
-    pub fn set_ahead_bytes(&mut self, lane: LaneId, bytes: u64) {
+    /// The receive credit: how many distinct chunks may be on the way or waiting for the
+    /// receiver's storage at once.
+    pub fn set_window(&mut self, chunks: u32) {
+        self.window_chunks = chunks.max(1);
+    }
+
+    /// How many arrived chunks the receiver says still wait for storage.
+    pub const fn set_unstored(&mut self, chunks: u32) {
+        self.unstored_chunks = chunks;
+    }
+
+    /// Tells the scheduler what else waits on a lane: `ahead_bytes` of more urgent traffic, and
+    /// `other_bulk_bytes` of other objects.
+    pub fn set_lane_load(&mut self, lane: LaneId, ahead_bytes: u64, other_bulk_bytes: u64) {
         if let Some(state) = self.lanes.get_mut(&lane) {
-            state.ahead_bytes = bytes;
+            state.ahead_bytes = ahead_bytes;
+            state.other_bulk_bytes = other_bulk_bytes;
+        }
+    }
+
+    /// Bytes of this object on `lane` that are not yet acknowledged.
+    pub fn lane_bulk_bytes(&self, lane: LaneId) -> u64 {
+        self.lanes.get(&lane).map_or(0, |state| state.queued_bytes)
+    }
+
+    /// Takes the session's view of a lane: whether it answers pings. A lane that stops taking
+    /// work gives back the chunks it has not started.
+    pub fn set_available(&mut self, lane: LaneId, available: bool) -> Vec<u32> {
+        let Some(state) = self.lanes.get_mut(&lane) else {
+            return Vec::new();
+        };
+        let was = state.available;
+        state.available = available;
+        if was && !available {
+            self.take_back_unstarted(lane)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn lane_estimate(&self, lane: LaneId) -> Option<LaneEstimate> {
+        self.lanes.get(&lane).map(|state| LaneEstimate {
+            estimator: state.estimator,
+            delivery: state.delivery,
+        })
+    }
+
+    /// Takes an estimate another object measured on the same lane: the lane is one link,
+    /// whichever object's chunk crosses it.
+    pub fn adopt_estimate(&mut self, lane: LaneId, estimate: LaneEstimate) {
+        if let Some(state) = self.lanes.get_mut(&lane) {
+            state.estimator = estimate.estimator;
+            state.delivery.merge(&estimate.delivery);
         }
     }
 
@@ -212,127 +217,170 @@ impl ChunkScheduler {
         if self.bitmap.is_complete() || !self.may_take_work(lane) {
             return None;
         }
-        while let Some(index) = self.pending.front().copied() {
-            if !self.bitmap.contains(index) && !self.inflight.contains_key(&(index, lane)) {
-                break;
-            }
-            self.pending.pop_front();
-        }
+        let bitmap = &self.bitmap;
+        self.pending.retain(|index| !bitmap.contains(*index));
+        let retry = self.pending.iter().position(|index| {
+            let key = (*index, lane);
+            !self.inflight.contains_key(&key) && !self.overdue.contains_key(&key)
+        });
         while self.next_unsent < self.layout.count() && self.bitmap.contains(self.next_unsent) {
             self.next_unsent += 1;
         }
-        let candidate = self
-            .pending
-            .front()
-            .copied()
-            .or_else(|| (self.next_unsent < self.layout.count()).then_some(self.next_unsent));
-        let Some(index) = candidate else {
-            return self.duplicate_tail(lane, now_micros);
+        let fresh = self.next_unsent < self.layout.count();
+        let candidate = match retry.and_then(|position| self.pending.get(position)) {
+            Some(index) => *index,
+            None if fresh
+                && self.outstanding_chunks.saturating_add(self.unstored_chunks)
+                    < self.window_chunks =>
+            {
+                self.next_unsent
+            }
+            None if fresh => return None,
+            None => return self.duplicate_tail(lane, now_micros),
         };
-        let len = self.layout.len_at(index)?;
+        let len = self.layout.len_at(candidate)?;
         if !self.passes_tail_guard(lane, len) {
             return None;
         }
-        if self.pending.front() == Some(&index) {
-            self.pending.pop_front();
+        if let Some(position) = retry {
+            self.pending.remove(position);
         } else {
             self.next_unsent += 1;
+            self.outstanding_chunks += 1;
         }
-        Some(self.assign(index, lane, len, now_micros, false))
+        Some(self.assign(candidate, lane, len, now_micros, false))
     }
 
-    /// Records a chunk as arrived and retires any copy still in flight elsewhere. Returns whether
-    /// it was new.
-    pub fn on_delivered(&mut self, index: u32, lane: LaneId, now_micros: u64) -> bool {
-        if let Some(flight) = self.inflight.remove(&(index, lane))
-            && let Some(state) = self.lanes.get_mut(&lane)
-        {
-            release(state, &flight);
-            state.observe_service(flight.assigned_at_micros, now_micros, flight.len);
-        } else if let Some(flight) = self.overdue.remove(&(index, lane))
-            && let Some(state) = self.lanes.get_mut(&lane)
-        {
-            state.observe_service(flight.assigned_at_micros, now_micros, flight.len);
+    /// Records that the lane's writer sealed the first slice of an attempt. The stall deadline
+    /// now counts from the wire, not from when the chunk was queued.
+    pub fn attempt_started(
+        &mut self,
+        index: u32,
+        lane: LaneId,
+        attempt: AttemptId,
+        now_micros: u64,
+    ) {
+        let busy_here = self.inflight.iter().any(|((other, owner), flight)| {
+            *owner == lane && *other != index && flight.started_at_micros.is_some()
+        });
+        let Some(flight) = self
+            .inflight
+            .get_mut(&(index, lane))
+            .filter(|flight| flight.attempt == attempt)
+        else {
+            return;
+        };
+        flight.started_at_micros = Some(now_micros);
+        if let Some(state) = self.lanes.get(&lane) {
+            let busy = busy_here || state.other_bulk_bytes > 0;
+            flight.mark = Some(state.delivery.mark(busy, now_micros));
+            let sending = state.estimator.drain_micros(u64::from(flight.len));
+            flight.deadline_micros = now_micros
+                .saturating_add(u64::from(state.estimator.rtt_micros()))
+                .saturating_add(
+                    sending
+                        .saturating_mul(Self::STALL_MULTIPLIER)
+                        .max(Self::MIN_STALL_MICROS),
+                );
         }
-        let retired = self.retire_copies_of(index);
+    }
+
+    /// Whether the lane should still send this attempt.
+    pub fn is_live(&self, index: u32, lane: LaneId, attempt: AttemptId) -> bool {
+        let matches = |flight: &InFlight| flight.attempt == attempt;
+        self.inflight.get(&(index, lane)).is_some_and(matches)
+            || self.overdue.get(&(index, lane)).is_some_and(matches)
+    }
+
+    /// Records a chunk as arrived and retires every other copy. Returns whether it was new.
+    ///
+    /// Only the attempt that was stored is timed. `None` is an acknowledgement sent again for a
+    /// chunk the receiver already held: it proves delivery but measures nothing.
+    pub fn on_delivered(
+        &mut self,
+        index: u32,
+        lane: LaneId,
+        attempt: Option<AttemptId>,
+        now_micros: u64,
+    ) -> bool {
+        if let Some(attempt) = attempt {
+            self.time_attempt(index, lane, attempt, now_micros);
+        }
+        let raced = self.retire_copies_of(index, lane);
         if !self.bitmap.insert(index) {
             return false;
+        }
+        if index < self.next_unsent {
+            self.outstanding_chunks = self.outstanding_chunks.saturating_sub(1);
         }
         let len = u64::from(self.layout.len_at(index).unwrap_or_default());
         self.delivered_bytes = self.delivered_bytes.saturating_add(len);
         if let Some(state) = self.lanes.get_mut(&lane) {
             state.delivered_bytes = state.delivered_bytes.saturating_add(len);
             state.delivered_chunks = state.delivered_chunks.saturating_add(1);
-            if retired > 0 {
+            if raced > 0 {
                 state.duplicate_wins = state.duplicate_wins.saturating_add(1);
             }
         }
         true
     }
 
-    /// Takes back a chunk the lane never sent, because another lane delivered it first or the
-    /// lane went away. Returns whether it needs sending again.
-    pub fn abandon(&mut self, index: u32, lane: LaneId) -> bool {
-        self.overdue.remove(&(index, lane));
-        let Some(flight) = self.inflight.remove(&(index, lane)) else {
-            return false;
-        };
-        if let Some(state) = self.lanes.get_mut(&lane) {
-            release(state, &flight);
-        }
-        !self.bitmap.contains(index) && self.requeue_front(index)
-    }
-
-    /// Returns chunks whose lane went quiet for too long, with the lane that held each.
+    /// Returns chunks that waited too long, with the lane that held each.
     ///
     /// Each goes to the front of the queue, not the back, so the next lane to pull carries it
-    /// first (XLINK, Zheng et al. 2021). The stalling lane's estimate is capped at what it
-    /// provably did not beat, and the lane becomes suspect, so the chunk does not go straight
-    /// back to it. The chunk stays overdue on that lane, so a late acknowledgement still corrects
-    /// the estimate.
+    /// first (XLINK, Zheng et al. 2021). A copy the lane started and did not deliver in time is
+    /// a stall: the lane's estimate is capped at what it provably did not beat, and the lane
+    /// becomes suspect, so the chunk does not go straight back to it. The copy stays overdue:
+    /// the writer may finish it, and a late acknowledgement still corrects the estimate. A copy
+    /// that never started waited for its load or its turn on this end, which says nothing about
+    /// the lane, so it is only taken back.
     pub fn detect_stalls(&mut self, now_micros: u64) -> Vec<(u32, LaneId)> {
-        let stalled: Vec<(u32, LaneId)> = self
+        let late: Vec<(u32, LaneId)> = self
             .inflight
             .iter()
             .filter(|(_, flight)| now_micros >= flight.deadline_micros)
             .map(|(key, _)| *key)
             .collect();
-        for (index, lane) in &stalled {
-            if let Some(flight) = self.inflight.remove(&(*index, *lane)) {
-                if let Some(state) = self.lanes.get_mut(lane) {
-                    release(state, &flight);
+        for key in &late {
+            let Some(flight) = self.inflight.remove(key) else {
+                continue;
+            };
+            if let Some(state) = self.lanes.get_mut(&key.1) {
+                release(state, &flight);
+                if let Some(started) = flight.started_at_micros {
                     state.stalls = state.stalls.saturating_add(1);
                     state.suspect = true;
-                    let elapsed = now_micros.saturating_sub(flight.assigned_at_micros);
                     state
                         .estimator
-                        .cap_delivery(flight.queued_ahead_bytes + u64::from(flight.len), elapsed);
+                        .cap_delivery(u64::from(flight.len), now_micros.saturating_sub(started));
+                    self.overdue.insert(*key, flight);
                 }
-                self.overdue.insert((*index, *lane), flight);
             }
-            if !self.bitmap.contains(*index) {
-                self.requeue_front(*index);
-            }
+            self.requeue_front(key.0);
         }
-        stalled
+        late
     }
 
-    /// Drops a lane and returns its outstanding chunks to the queue.
+    /// Drops a lane and returns every chunk it held to the queue, started or not.
     pub fn remove_lane(&mut self, lane: LaneId) -> Vec<u32> {
         self.overdue.retain(|(_, owner), _| *owner != lane);
-        let orphaned = self.take_back(lane);
+        let held: Vec<u32> = self.attempts_on(lane, |_| true);
+        for index in &held {
+            self.retire(*index, lane);
+        }
         self.lanes.remove(&lane);
-        orphaned
+        held
     }
 
-    /// Suspends or resumes a lane for the probe, returning chunks a suspension took back.
+    /// Suspends or resumes a lane for the probe, returning chunks a suspension took back. A
+    /// chunk the lane already started stays with it.
     pub fn set_suspended(&mut self, lane: LaneId, suspended: bool) -> Vec<u32> {
         let Some(state) = self.lanes.get_mut(&lane) else {
             return Vec::new();
         };
         state.suspended = suspended;
         if suspended {
-            self.take_back(lane)
+            self.take_back_unstarted(lane)
         } else {
             Vec::new()
         }
@@ -342,6 +390,24 @@ impl ChunkScheduler {
         if let Some(state) = self.lanes.get_mut(&lane) {
             state.parked = parked;
         }
+    }
+
+    /// Puts back to work the lanes the probe stopped, when no other lane can work. The probe
+    /// compares lanes; with one lane left, a stopped lane only stops the object. Returns whether
+    /// a lane came back.
+    pub fn lift_probe_holds(&mut self) -> bool {
+        if self.working_lane_count() > 0 {
+            return false;
+        }
+        let mut lifted = false;
+        for state in self.lanes.values_mut() {
+            if state.available && !state.suspect && (state.suspended || state.parked) {
+                state.suspended = false;
+                state.parked = false;
+                lifted = true;
+            }
+        }
+        lifted
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -374,7 +440,7 @@ impl ChunkScheduler {
     pub fn working_lane_count(&self) -> usize {
         self.lanes
             .values()
-            .filter(|state| state.is_working())
+            .filter(|state| state.takes_work())
             .count()
     }
 
@@ -385,7 +451,7 @@ impl ChunkScheduler {
         }
         self.lanes
             .iter()
-            .filter(|(_, state)| state.is_working())
+            .filter(|(_, state)| state.takes_work())
             .min_by_key(|(lane, state)| (state.estimator.bandwidth_kbps(), **lane))
             .map(|(lane, _)| *lane)
     }
@@ -400,7 +466,7 @@ impl ChunkScheduler {
             duplicate_wins: state.duplicate_wins,
             stalls: state.stalls,
             inflight_chunks: state.inflight_chunks,
-            inflight_limit: state.inflight_limit(chunk_len, ceiling),
+            inflight_limit: state.inflight_limit(chunk_len, Self::QUEUE_TARGET_MICROS, ceiling),
             bandwidth_kbps: state.estimator.bandwidth_kbps(),
             rtt_micros: state.estimator.rtt_micros(),
             suspect: state.suspect,
@@ -412,10 +478,12 @@ impl ChunkScheduler {
         let Some(state) = self.lanes.get(&lane) else {
             return false;
         };
-        state.is_working()
-            && !state.suspect
-            && state.inflight_chunks
-                < state.inflight_limit(self.layout.chunk_len(), self.max_inflight_per_lane)
+        state.takes_work()
+            && state.has_room(
+                self.layout.chunk_len(),
+                Self::QUEUE_TARGET_MICROS,
+                self.max_inflight_per_lane,
+            )
             && self.is_best_in_radio_group(lane, state)
             && self.is_among_fastest(lane)
     }
@@ -427,7 +495,7 @@ impl ChunkScheduler {
         let mut ranked: Vec<(u32, LaneId)> = self
             .lanes
             .iter()
-            .filter(|(_, state)| state.is_working() && !state.suspect)
+            .filter(|(_, state)| state.takes_work())
             .map(|(id, state)| (state.estimator.bandwidth_kbps(), *id))
             .collect();
         ranked.sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
@@ -448,7 +516,7 @@ impl ChunkScheduler {
         };
         self.lanes
             .iter()
-            .filter(|(_, other)| other.is_working() && other.radio_group == state.radio_group)
+            .filter(|(_, other)| other.takes_work() && other.radio_group == state.radio_group)
             .max_by_key(|(id, other)| key(**id, other))
             .is_none_or(|(best, _)| *best == lane)
     }
@@ -477,7 +545,7 @@ impl ChunkScheduler {
     fn fastest_working_lane(&self) -> Option<LaneLoad> {
         self.lanes
             .iter()
-            .filter(|(_, state)| state.is_working() && !state.suspect)
+            .filter(|(_, state)| state.takes_work())
             .max_by_key(|(lane, state)| {
                 (state.estimator.bandwidth_kbps(), std::cmp::Reverse(**lane))
             })
@@ -492,10 +560,14 @@ impl ChunkScheduler {
         now_micros: u64,
         duplicate: bool,
     ) -> Assignment {
-        let mut queued_ahead_bytes = 0;
+        let attempt = self.next_attempt;
+        self.next_attempt = attempt.next();
         let mut deadline_micros = now_micros;
         if let Some(state) = self.lanes.get_mut(&lane) {
-            queued_ahead_bytes = state.queued_bytes.saturating_add(state.ahead_bytes);
+            let queued_ahead_bytes = state
+                .queued_bytes
+                .saturating_add(state.ahead_bytes)
+                .saturating_add(state.other_bulk_bytes);
             state.queued_bytes = state.queued_bytes.saturating_add(u64::from(len));
             state.inflight_chunks += 1;
             let ahead = state.estimator.drain_micros(queued_ahead_bytes);
@@ -503,20 +575,27 @@ impl ChunkScheduler {
             deadline_micros = deadline_micros
                 .saturating_add(ahead)
                 .saturating_add(u64::from(state.estimator.rtt_micros()))
-                .saturating_add((sending * Self::STALL_MULTIPLIER).max(Self::MIN_STALL_MICROS));
+                .saturating_add(
+                    sending
+                        .saturating_mul(Self::STALL_MULTIPLIER)
+                        .max(Self::MIN_STALL_MICROS),
+                );
         }
         self.inflight.insert(
             (index, lane),
             InFlight {
+                attempt,
                 assigned_at_micros: now_micros,
+                started_at_micros: None,
+                mark: None,
                 deadline_micros,
                 len,
-                queued_ahead_bytes,
             },
         );
         Assignment {
             index,
             lane,
+            attempt,
             len,
             duplicate,
         }
@@ -524,7 +603,7 @@ impl ChunkScheduler {
 
     /// Sends an outstanding chunk a second time once only the tail remains, to a lane that would
     /// deliver it before the lane already holding it. The first copy to arrive wins and the
-    /// other is abandoned.
+    /// other is retired.
     fn duplicate_tail(&mut self, lane: LaneId, now_micros: u64) -> Option<Assignment> {
         let lane_count = u32::try_from(self.working_lane_count()).unwrap_or(u32::MAX);
         if self.bitmap.remaining() > lane_count.saturating_mul(2) {
@@ -535,7 +614,9 @@ impl ChunkScheduler {
             .inflight
             .iter()
             .filter(|((index, holder), _)| {
-                *holder != lane && !self.inflight.contains_key(&(*index, lane))
+                *holder != lane
+                    && !self.inflight.contains_key(&(*index, lane))
+                    && !self.overdue.contains_key(&(*index, lane))
             })
             .map(|((index, holder), flight)| (flight.assigned_at_micros, *index, *holder))
             .collect();
@@ -548,48 +629,86 @@ impl ChunkScheduler {
         Some(self.assign(index, lane, len, now_micros, true))
     }
 
-    fn requeue_front(&mut self, index: u32) -> bool {
-        if self.pending.contains(&index) {
-            return false;
+    /// Counts a copy that arrived on `lane`, and takes a delivery-rate sample if it is the
+    /// attempt the lane is still timing.
+    fn time_attempt(&mut self, index: u32, lane: LaneId, attempt: AttemptId, now_micros: u64) {
+        let key = (index, lane);
+        let matches = |flight: &InFlight| flight.attempt == attempt;
+        let flight = if self.inflight.get(&key).is_some_and(matches) {
+            self.inflight.remove(&key).inspect(|flight| {
+                if let Some(state) = self.lanes.get_mut(&lane) {
+                    release(state, flight);
+                }
+            })
+        } else if self.overdue.get(&key).is_some_and(matches) {
+            self.overdue.remove(&key)
+        } else {
+            None
+        };
+        let len = self.layout.len_at(index).unwrap_or_default();
+        let Some(state) = self.lanes.get_mut(&lane) else {
+            return;
+        };
+        let mark = flight.and_then(|flight| flight.mark);
+        if let Some((bytes, micros)) = state.delivery.on_delivered(len, mark, now_micros) {
+            state.estimator.observe_delivery(bytes, micros);
         }
-        self.pending.push_front(index);
-        true
+        state.suspect = false;
     }
 
-    fn retire_copies_of(&mut self, index: u32) -> usize {
+    fn requeue_front(&mut self, index: u32) {
+        if !self.bitmap.contains(index) && !self.pending.contains(&index) {
+            self.pending.push_front(index);
+        }
+    }
+
+    /// Removes every copy of a chunk, overdue ones included, and returns how many were on
+    /// other lanes than the one that delivered it.
+    fn retire_copies_of(&mut self, index: u32, delivering: LaneId) -> usize {
+        let range = (index, LaneId::new(0))..=(index, LaneId::MAX);
         let copies: Vec<(u32, LaneId)> = self
             .inflight
-            .range((index, LaneId::new(0))..=(index, LaneId::MAX))
+            .range(range.clone())
+            .chain(self.overdue.range(range))
             .map(|(key, _)| *key)
             .collect();
         for key in &copies {
+            self.overdue.remove(key);
             if let Some(flight) = self.inflight.remove(key)
                 && let Some(state) = self.lanes.get_mut(&key.1)
             {
                 release(state, &flight);
             }
         }
-        copies.len()
+        copies
+            .iter()
+            .filter(|(_, lane)| *lane != delivering)
+            .count()
     }
 
-    fn take_back(&mut self, lane: LaneId) -> Vec<u32> {
-        let held: Vec<u32> = self
-            .inflight
-            .keys()
-            .filter(|(_, owner)| *owner == lane)
-            .map(|(index, _)| *index)
-            .collect();
+    fn take_back_unstarted(&mut self, lane: LaneId) -> Vec<u32> {
+        let held = self.attempts_on(lane, |flight| flight.started_at_micros.is_none());
         for index in &held {
-            if let Some(flight) = self.inflight.remove(&(*index, lane))
-                && let Some(state) = self.lanes.get_mut(&lane)
-            {
-                release(state, &flight);
-            }
-            if !self.bitmap.contains(*index) {
-                self.requeue_front(*index);
-            }
+            self.retire(*index, lane);
         }
         held
+    }
+
+    fn attempts_on(&self, lane: LaneId, keep: impl Fn(&InFlight) -> bool) -> Vec<u32> {
+        self.inflight
+            .iter()
+            .filter(|((_, owner), flight)| *owner == lane && keep(flight))
+            .map(|((index, _), _)| *index)
+            .collect()
+    }
+
+    fn retire(&mut self, index: u32, lane: LaneId) {
+        if let Some(flight) = self.inflight.remove(&(index, lane))
+            && let Some(state) = self.lanes.get_mut(&lane)
+        {
+            release(state, &flight);
+        }
+        self.requeue_front(index);
     }
 }
 

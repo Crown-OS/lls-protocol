@@ -65,6 +65,13 @@ impl CongestionController {
         self.rate.set_bounds(floor, ceiling);
     }
 
+    /// Sets new bounds and moves the target inside them now, so a lowered ceiling takes effect
+    /// before the next feedback report.
+    pub fn cap(&mut self, floor: Bitrate, ceiling: Bitrate) {
+        self.rate.set_bounds(floor, ceiling);
+        self.rate.enforce_bounds();
+    }
+
     pub const fn set_padding(&mut self, padding: ProbePadding) {
         self.padding = padding;
     }

@@ -282,3 +282,138 @@ fn signals_cross_on_their_lanes_and_unshared_features_are_refused_at_once() {
 
     assert!(send("RingV1", r#"{"action":"Start"}"#).is_err());
 }
+
+#[test]
+fn paired_runtimes_transfer_files_in_both_directions() -> Result<(), Box<dyn std::error::Error>> {
+    let (computer, phone, computer_id, phone_id) = paired("file-computer", "file-phone");
+    let computer_id = device(computer_id.as_deref());
+    let phone_id = device(phone_id.as_deref());
+    for (sender, receiver, peer) in [
+        (&computer, &phone, phone_id),
+        (&phone, &computer, computer_id),
+    ] {
+        let path = sender.directory.join("sample.bin");
+        let bytes = vec![0x73; 2 * 1024 * 1024 + 1];
+        std::fs::write(&path, &bytes)?;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (outcome, result) = mpsc::sync_channel(1);
+            sender.send(Command::SendFile {
+                peer,
+                path: path.clone(),
+                outcome,
+            });
+            if result.recv_timeout(PATIENCE)?? != 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the file lane did not authenticate"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let received = receiver
+            .wait_for("fileReceived", |_| true)
+            .and_then(|event| text(&event, "path"))
+            .ok_or("no received event")?;
+        assert_eq!(std::fs::read(received)?, bytes);
+        let matches_source = |event: &Value| text(event, "source").as_deref() == path.to_str();
+        assert!(sender.wait_for("fileProgress", matches_source).is_some());
+        assert!(sender.wait_for("fileSent", matches_source).is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn file_permission_can_be_revoked_and_restored_on_the_same_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    use llts_signaling::device::Feature;
+    let (computer, phone, _, phone_id) = paired("access-computer", "access-phone");
+    let peer = device(phone_id.as_deref());
+    let path = computer.directory.join("access-test.txt");
+    std::fs::write(&path, b"access test")?;
+    let send = || -> Result<bool, Box<dyn std::error::Error>> {
+        let (outcome, result) = mpsc::sync_channel(1);
+        computer.send(Command::SendFile {
+            peer,
+            path: path.clone(),
+            outcome,
+        });
+        Ok(result.recv_timeout(PATIENCE)?? != 0)
+    };
+    let set_enabled = |enabled| {
+        computer.send(Command::Node(NodeCommand::SetFeature {
+            peer,
+            feature: Feature::Files,
+            enabled,
+        }))
+    };
+    for pass in 0..2 {
+        let deadline = Instant::now() + PATIENCE;
+        while !send()? {
+            assert!(Instant::now() < deadline, "no file lane on pass {pass}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(phone.wait_for("fileReceived", |_| true).is_some());
+        assert!(computer.wait_for("fileSent", |_| true).is_some());
+        set_enabled(false);
+        assert!(computer.wait_for("devicesChanged", |_| true).is_some());
+        assert!(!send()?);
+        set_enabled(true);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_queued_file_does_not_cancel_a_second_file_with_the_same_name()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (computer, phone, _, phone_id) = paired("cancel-computer", "cancel-phone");
+    let peer = device(phone_id.as_deref());
+    let first = computer.directory.join("first").join("sample.bin");
+    let second = computer.directory.join("second").join("sample.bin");
+    std::fs::create_dir_all(computer.directory.join("first"))?;
+    std::fs::create_dir_all(computer.directory.join("second"))?;
+    std::fs::File::create(&first)?.set_len(16 << 20)?;
+    std::fs::write(&second, b"the second send")?;
+    let deadline = Instant::now() + PATIENCE;
+    let send = |path: &PathBuf| -> Result<u32, Box<dyn std::error::Error>> {
+        let (outcome, result) = mpsc::sync_channel(1);
+        computer.send(Command::SendFile {
+            peer,
+            path: path.clone(),
+            outcome,
+        });
+        Ok(result.recv_timeout(PATIENCE)??)
+    };
+    let id = loop {
+        let id = send(&first)?;
+        if id != 0 {
+            break id;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    computer.send(Command::CancelFile { peer, id });
+    assert_ne!(send(&second)?, 0);
+    let received = phone
+        .wait_for("fileReceived", |_| true)
+        .and_then(|event| text(&event, "path"))
+        .ok_or("no received file")?;
+    assert_eq!(std::fs::read(received)?, b"the second send");
+    let mut failed = false;
+    let mut sent = false;
+    while !failed || !sent {
+        let event = computer
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        let source = text(&event, "source");
+        match text(&event, "type").as_deref() {
+            Some("fileFailed") if source.as_deref() == first.to_str() => failed = true,
+            Some("fileSent") if source.as_deref() == second.to_str() => sent = true,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+mod cancel;
+mod outage;

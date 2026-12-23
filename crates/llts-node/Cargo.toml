@@ -15,6 +15,10 @@ llts-core = { workspace = true }
 llts-signaling = { workspace = true }
 llts-transport = { workspace = true }
 llts-wire = { workspace = true }
+llts-multipath = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
 blake3 = { workspace = true }
 curve25519-dalek = { workspace = true }
 getrandom = { workspace = true }

@@ -21,6 +21,7 @@ use crate::util::wake::{WakeReceiver, Waker};
 /// What the runtime thread owns: every piece of protocol state, touched by no other thread.
 #[derive(Debug)]
 pub(super) struct EventLoop {
+    pub(super) files: Option<llts_node::multipath::FileService>,
     pub(super) driver: Driver<FileTrustStore>,
     pub(super) node: Node,
     pub(super) media: MediaPipelines,
@@ -37,6 +38,7 @@ pub(super) struct EventLoop {
 /// The runtime thread's ends of the channels to and from the JNI side.
 #[derive(Debug)]
 pub(super) struct Wiring {
+    pub(super) files: Option<llts_node::multipath::FileService>,
     pub(super) commands: Receiver<Command>,
     pub(super) wake: WakeReceiver,
     pub(super) waker: Waker,
@@ -72,6 +74,7 @@ impl EventLoop {
             features,
             ffsp,
             port,
+            files: wiring.files,
             commands: wiring.commands,
             wake: wiring.wake,
             events: wiring.events,
@@ -81,9 +84,18 @@ impl EventLoop {
 
     pub(super) fn run(mut self) {
         self.drain_node();
+        let mut watched = Vec::new();
         loop {
-            let descriptors = [self.driver.as_raw_fd(), self.wake.as_raw_fd()];
-            if let Err(error) = wait_readable(descriptors, self.next_wake()) {
+            let descriptors = [
+                self.driver.as_raw_fd(),
+                self.wake.as_raw_fd(),
+                self.files
+                    .as_ref()
+                    .map_or(-1, |files| files.listener().as_raw_fd()),
+            ]
+            .into_iter()
+            .chain(self.driver.backup_fds().map(|fd| fd.as_raw_fd()));
+            if let Err(error) = wait_readable(&mut watched, descriptors, self.next_wake()) {
                 self.report(&error);
             }
             self.wake.drain();
@@ -97,6 +109,11 @@ impl EventLoop {
             self.route_driver_events();
             self.run_node_timers();
             self.drain_node();
+            if let Some(files) = &mut self.files
+                && let Err(error) = files.update(&mut self.driver, &self.node)
+            {
+                self.report(&error);
+            }
         }
     }
 
@@ -107,10 +124,14 @@ impl EventLoop {
             .node
             .next_timeout()
             .map(|at| at.saturating_elapsed_since(now.instant));
-        match (self.driver.next_timeout(), node) {
-            (Some(driver), Some(node)) => Some(driver.min(node)),
-            (driver, node) => driver.or(node),
-        }
+        [
+            self.driver.next_timeout(),
+            node,
+            self.files.as_ref().and_then(|files| files.next_poll()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn execute_commands(&mut self) -> Flow {

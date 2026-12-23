@@ -50,6 +50,21 @@ pub(crate) fn file_offer(peer: &DeviceId, transfer: u32, host: Option<SocketAddr
     .to_string()
 }
 
+pub(crate) fn file_event(peer: &DeviceId, event: llts_node::multipath::FileEvent) -> String {
+    use llts_node::multipath::FileEvent;
+    let peer = device_hex(peer);
+    match event {
+        FileEvent::Receiving{id,name,delivered,total} => json!({"type":"fileReceiving","transferId":id,"name":name,"peer":peer,"delivered":delivered,"total":total}),
+        FileEvent::ReceiveFailed{id,reason,..} => json!({"type":"fileFailed","transferId":id,"reason":reason,"peer":peer}),
+        FileEvent::Received{id,path} => json!({"type":"fileReceived","transferId":id,"peer":peer,"path":path}),
+        FileEvent::Sent{source,id} => json!({"type":"fileSent","transferId":id,"peer":peer,"source":source}),
+        FileEvent::Progress {source,delivered,total,id} => json!({"type":"fileProgress","transferId":id,"peer":peer,"source":source,"delivered":delivered,"total":total}),
+        FileEvent::SendFailed {source,reason,id} => json!({"type":"fileFailed","transferId":id,"peer":peer,"reason":reason,"source":source}),
+        FileEvent::Failed(reason) => json!({"type":"fileFailed","peer":peer,"reason":reason}),
+    }
+    .to_string()
+}
+
 pub(crate) fn app_event(event: &AppEvent, node: &Node) -> String {
     app_event_value(event, node).to_string()
 }

@@ -1,3 +1,4 @@
+use llts_multipath::crypto::{Role, SessionSecret};
 use llts_wire::packet::HandshakePattern;
 use snow::HandshakeState;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -69,6 +70,7 @@ impl core::fmt::Debug for PresharedKey {
 pub struct SessionKeys {
     pub sending: SendingCipher,
     pub receiving: ReceivingCipher,
+    pub(crate) multipath: Option<(Role, SessionSecret)>,
 }
 
 impl SessionKeys {
@@ -78,6 +80,15 @@ impl SessionKeys {
         mut responder_to_initiator: [u8; TrafficSecret::LEN],
         is_initiator: bool,
     ) -> Self {
+        let mut exporter = blake3::Hasher::new_derive_key("crownos.llts.multipath.v2 Noise split");
+        exporter.update(&initiator_to_responder);
+        exporter.update(&responder_to_initiator);
+        let secret = SessionSecret::from_bytes(exporter.finalize().into());
+        let role = if is_initiator {
+            Role::Initiator
+        } else {
+            Role::Responder
+        };
         let outbound = KeySchedule::new(
             TrafficSecret::from_bytes(initiator_to_responder),
             Direction::InitiatorToResponder,
@@ -97,6 +108,7 @@ impl SessionKeys {
         Self {
             sending: SendingCipher::new(sending),
             receiving: ReceivingCipher::new(receiving),
+            multipath: Some((role, secret)),
         }
     }
 }

@@ -9,6 +9,8 @@
 //! translation to and from a real driver, so a runtime is mostly plumbing.
 
 pub mod bridge;
+#[cfg(unix)]
+pub mod multipath;
 
 mod clock;
 mod config;

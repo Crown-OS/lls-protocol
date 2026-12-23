@@ -29,7 +29,7 @@ impl SessionControl {
     }
 
     /// The message type of a control-stream message, if it is long enough to have one.
-    pub fn message_type(message: &[u8]) -> Option<u16> {
+    pub const fn message_type(message: &[u8]) -> Option<u16> {
         match message {
             [low, high, ..] => Some(u16::from_le_bytes([*low, *high])),
             _ => None,

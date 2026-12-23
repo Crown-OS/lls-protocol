@@ -7,7 +7,7 @@
 
 use super::{FrameHeader, FrameKind, LaneId, SliceHeader, StreamFramer, TAG_LEN};
 use crate::MultipathError;
-use crate::object::ObjectId;
+use crate::object::{AttemptId, ObjectId};
 use crate::route::TrafficClass;
 
 #[test]
@@ -55,6 +55,7 @@ fn only_the_first_slice_carries_a_digest() {
     let first = SliceHeader {
         object: ObjectId::new(3),
         chunk: 9,
+        attempt: AttemptId::new(4),
         offset: 0,
         digest: Some([5; 32]),
     };

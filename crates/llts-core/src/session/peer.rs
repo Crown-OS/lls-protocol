@@ -4,30 +4,33 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use llts_wire::packet::{
-    BodyPrefix, ControlEnvelope, FeedbackReport, MediaPacketView, NackRequest, PacketFlags,
-    PacketHeader, PacketKind, PathProbe, PathProbeAck, RepairPacketView,
+    BodyPrefix, ControlEnvelope, FeedbackEntry, FeedbackReport, MediaPacketView, NackRequest,
+    PacketFlags, PacketHeader, PacketKind, PathProbe, PathProbeAck, RepairPacketView,
 };
 use llts_wire::{
     FrameId, MediaTimestamp, MonotonicMicros, ProtocolVersion, SequenceNumber, StreamClass,
     WireError,
 };
 
+use super::path_link::PathLink;
 use super::stream_table::{StreamChannel, StreamTable};
 use super::{
-    Action, ClockSync, Event, Liveness, MediaBudget, PathChallenge, PathId, PathManager,
-    PeerConfig, SentHistory, SentPacket, SessionControl, SessionPools, TransportFeedback,
+    Action, ClockSync, Event, Liveness, MediaBudget, PathChallenge, PathConfirmation, PathId,
+    PathManager, PeerConfig, SentPacket, SessionControl, SessionPools, TransportFeedback,
     frame_byte_budget,
 };
 use crate::CoreError;
 use crate::buffer::Datagram;
 use crate::channel::{Delivery, InputChannel, InputDelivery, ReliableChannel};
-use crate::clock::{Instant, RoundTripFilter};
-use crate::congestion::{AckedPacket, CongestionController};
+use crate::clock::Instant;
+use crate::congestion::AckedPacket;
 use crate::link::LinkQuality;
-use crate::send::{LanePacer, PacerLane};
+use crate::send::PacerLane;
 use crate::stats::StatsSnapshot;
 use crate::stream::{MediaKind, MediaPools, MediaStream, MediaStreamConfig, StreamKey};
 use crate::units::{Bitrate, LossRate};
+
+mod paths;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingProbe {
@@ -37,24 +40,37 @@ struct PendingProbe {
 
 /// Where a stream's output goes while the session services it.
 struct Outlets<'a> {
-    pacer: &'a mut LanePacer,
+    primary: &'a mut PathLink,
+    secondaries: &'a mut [PathLink],
+    assignments: &'a [(StreamKey, PathId)],
     actions: &'a mut VecDeque<Action>,
     keyframe_requests: &'a mut Vec<StreamKey>,
-    active_path: PathId,
-    round_trip: Duration,
 }
 
 impl Outlets<'_> {
+    /// The path a stream sends on: its assigned path, or the active one.
+    fn link(&mut self, key: StreamKey) -> &mut PathLink {
+        let path = assigned_path(self.assignments, key);
+        match self
+            .secondaries
+            .iter_mut()
+            .find(|link| Some(link.id) == path)
+        {
+            Some(link) => link,
+            None => self.primary,
+        }
+    }
+
     /// Paced kinds wait in their class's lane; feedback, NACKs and probes leave at once, since
     /// their whole value is arriving quickly and they are too small to matter to the pacer.
-    fn route(&mut self, class: StreamClass, datagram: Datagram) {
+    fn route(&mut self, key: StreamKey, datagram: Datagram) {
+        let link = self.link(key);
         if BodyPrefix::is_carried_by(datagram.header().kind) {
-            self.pacer.enqueue(PacerLane::for_class(class), datagram);
+            link.pacer
+                .enqueue(PacerLane::for_class(key.class), datagram);
         } else {
-            self.actions.push_back(Action::Transmit {
-                path: self.active_path,
-                datagram,
-            });
+            let path = link.id;
+            self.actions.push_back(Action::Transmit { path, datagram });
         }
     }
 }
@@ -66,19 +82,27 @@ impl Outlets<'_> {
 /// byte-identical logic.
 ///
 /// Streams are opened explicitly and anything addressed to one that is not open is refused.
-/// Paced packets from every stream share one departure clock, with control, input and audio
-/// ahead of video, and each carries a transport sequence so the peer's arrival reports feed a
-/// single delay-based controller whose estimate the session then divides between the streams.
+/// Paced packets from every stream on a path share that path's departure clock, with control,
+/// input and audio ahead of video, and each carries a transport sequence so the peer's arrival
+/// reports feed the path's delay-based controller, whose estimate the session then divides
+/// between the streams on that path.
+///
+/// A session has one path unless the driver raises [`PeerSession::set_max_paths`]. Then every
+/// validated path keeps its own controller, pacer, round trip and loss, and the driver moves
+/// streams between paths with [`PeerSession::assign_stream`].
 #[derive(Debug)]
 pub struct PeerSession {
     config: PeerConfig,
     pools: SessionPools,
     streams: StreamTable,
-    pacer: LanePacer,
-    congestion: CongestionController,
-    round_trip: RoundTripFilter,
-    quality: LinkQuality,
-    sent: SentHistory,
+    /// The active path, which carries session packets and every stream not assigned elsewhere.
+    primary: PathLink,
+    secondaries: Vec<PathLink>,
+    assignments: Vec<(StreamKey, PathId)>,
+    /// Grows each time a path joins, leaves or becomes active.
+    path_set_version: u32,
+    /// The sequence of the last feedback report, to notice a report that went missing.
+    last_report: Option<SequenceNumber>,
     feedback: TransportFeedback,
     transport_sequence: SequenceNumber,
     probe_sequence: SequenceNumber,
@@ -93,20 +117,14 @@ pub struct PeerSession {
 }
 
 impl PeerSession {
-    const PACER_CAPACITY_BYTES: usize = 1 << 22;
-
     /// Reliable fragments a lane may hold before its channel is asked for more, so a channel's
     /// retransmit timer runs from when a fragment nearly leaves, not from when it was queued.
     const RELIABLE_LANE_DEPTH: usize = 4;
 
-    const PENDING_PROBES: usize = 8;
+    /// Eight probes in flight on each path, so a slow path's answer is still matched.
+    const PENDING_PROBES: usize = 8 * PathManager::MAX_PATHS;
 
     pub fn new(config: PeerConfig, pools: SessionPools) -> Self {
-        let congestion = CongestionController::new(
-            config.initial_bitrate,
-            config.min_bitrate,
-            config.max_bitrate,
-        );
         let mut streams = StreamTable::new();
         let control = ReliableChannel::new(
             StreamKey::CONTROL,
@@ -120,11 +138,16 @@ impl PeerSession {
             StreamChannel::Reliable(Box::new(control)),
         );
         Self {
-            pacer: LanePacer::new(congestion.pacing_rate(), Self::PACER_CAPACITY_BYTES),
-            congestion,
-            round_trip: RoundTripFilter::new(),
-            quality: LinkQuality::pristine(config.link),
-            sent: SentHistory::new(),
+            primary: PathLink::new(
+                PathId::default(),
+                &config,
+                config.link,
+                Instant::SESSION_START,
+            ),
+            secondaries: Vec::with_capacity(PathManager::MAX_PATHS - 1),
+            assignments: Vec::new(),
+            path_set_version: 0,
+            last_report: None,
             feedback: TransportFeedback::new(config.sizing),
             transport_sequence: SequenceNumber::ZERO,
             probe_sequence: SequenceNumber::ZERO,
@@ -146,12 +169,14 @@ impl PeerSession {
         &self.config
     }
 
+    /// The active path's quality.
     pub const fn link_quality(&self) -> LinkQuality {
-        self.quality
+        self.primary.quality
     }
 
+    /// The active path's target.
     pub const fn target_bitrate(&self) -> Bitrate {
-        self.congestion.target_bitrate()
+        self.primary.congestion.target_bitrate()
     }
 
     pub const fn active_path(&self) -> PathId {
@@ -231,6 +256,7 @@ impl PeerSession {
         }
         let closed = self.streams.remove(key).is_some();
         if closed {
+            self.assignments.retain(|(assigned, _)| *assigned != key);
             self.emit_rate_actions();
         }
         closed
@@ -242,19 +268,22 @@ impl PeerSession {
 
     /// The earliest instant at which the session has something to do.
     pub fn next_timeout(&self, now: Instant) -> Option<Instant> {
-        let round_trip = self.quality.round_trip;
         let streams = self.streams.iter().map(|channel| match channel {
             StreamChannel::Media(stream) => stream.next_timeout(),
-            StreamChannel::Reliable(channel) => channel.next_timeout(now, round_trip),
+            StreamChannel::Reliable(channel) => {
+                let round_trip = self.link_for(channel.key()).quality.round_trip;
+                channel.next_timeout(now, round_trip)
+            }
             StreamChannel::Input(channel) => channel.next_timeout(),
         });
+        let pacers = self.links().map(|link| link.pacer.next_departure(now));
         [
-            self.pacer.next_departure(now),
             self.feedback.next_deadline(),
             self.liveness.next_deadline(now),
             self.path.next_deadline(),
         ]
         .into_iter()
+        .chain(pacers)
         .chain(streams)
         .flatten()
         .min()
@@ -272,7 +301,7 @@ impl PeerSession {
     pub fn handle(&mut self, now: Instant, event: &Event<'_>) -> Result<(), CoreError> {
         match event {
             Event::SliceEncoded { stream, slice } => {
-                let quality = self.quality;
+                let quality = self.link_for(*stream).quality;
                 match self.stream_mut(*stream)? {
                     StreamChannel::Media(media) => media.on_slice(*slice, &quality, now)?,
                     StreamChannel::Reliable(_) | StreamChannel::Input(_) => {
@@ -322,6 +351,7 @@ impl PeerSession {
                 }
             },
             Event::PathCandidate(path) => {
+                self.path.reopen(*path);
                 let challenge = self.path.begin_validation(*path, now);
                 self.send_challenge(challenge, now)?;
             }
@@ -330,7 +360,7 @@ impl PeerSession {
                 self.send_probe(self.path.active(), PacketFlags::empty(), token, now)?;
             }
             Event::LinkChanged(kind) => {
-                self.quality.kind = *kind;
+                self.primary.quality.kind = *kind;
                 self.config.link = *kind;
             }
             Event::TimerExpired => {}
@@ -341,7 +371,8 @@ impl PeerSession {
     pub fn stats(&self, key: StreamKey) -> Option<StatsSnapshot> {
         match self.streams.get(key)? {
             StreamChannel::Media(stream) => {
-                Some(stream.stats(&self.quality, self.congestion.pacing_rate()))
+                let link = self.link_for(key);
+                Some(stream.stats(&link.quality, link.congestion.pacing_rate()))
             }
             StreamChannel::Reliable(_) | StreamChannel::Input(_) => None,
         }
@@ -352,6 +383,27 @@ impl PeerSession {
         self.streams
             .get_mut(key)
             .ok_or(CoreError::UnknownStream { stream })
+    }
+
+    /// An authenticated stream can keep the session alive without validating a UDP path.
+    pub const fn note_backup_alive(&mut self, now: Instant) {
+        self.liveness.note_inbound(now);
+    }
+
+    /// A control envelope from an ordered lane has no UDP arrival time or path.
+    pub fn receive_backup_control(&mut self, now: Instant, bytes: &[u8]) -> Result<(), CoreError> {
+        let (header, _) = PacketHeader::read_from(bytes)?;
+        let key = StreamKey::from_stream_id(header.stream)
+            .filter(|_| header.stream.session_tag() == self.config.local_tag)
+            .ok_or(CoreError::UnknownStream {
+                stream: header.stream.get(),
+            })?;
+        if header.kind != PacketKind::Control {
+            return Err(mismatch(key, header.kind));
+        }
+        self.dispatch_to_stream(key, header.kind, bytes, now)?;
+        self.note_backup_alive(now);
+        self.pump(now)
     }
 
     fn on_datagram(
@@ -377,6 +429,9 @@ impl PeerSession {
         }
 
         self.liveness.note_inbound(now);
+        if let Some(link) = self.link_by_id_mut(path) {
+            link.last_inbound = now;
+        }
         if let Some(challenge) = self.path.observe_arrival(path, now) {
             self.send_challenge(challenge, now)?;
         }
@@ -392,7 +447,8 @@ impl PeerSession {
 
         match header.kind {
             PacketKind::Feedback if key == StreamKey::CONTROL => {
-                self.on_transport_feedback(&FeedbackReport::parse(bytes)?, now);
+                let report = FeedbackReport::parse(bytes)?;
+                self.on_transport_feedback(&report, header.sequence, path, now);
             }
             PacketKind::Probe if key == StreamKey::CONTROL => {
                 self.answer_probe(&header, PathProbe::parse(bytes)?, path, arrived_at, now)?;
@@ -447,15 +503,36 @@ impl PeerSession {
         Ok(())
     }
 
-    fn on_transport_feedback(&mut self, report: &FeedbackReport<'_>, now: Instant) {
+    fn on_transport_feedback(
+        &mut self,
+        report: &FeedbackReport<'_>,
+        report_sequence: SequenceNumber,
+        report_path: PathId,
+        now: Instant,
+    ) {
+        let multipath = self.is_multipath();
+        let per_path_loss = multipath && !self.secondaries.is_empty();
+        if per_path_loss && self.report_went_missing(report_sequence) {
+            for link in self.links_mut() {
+                link.note_report_lost();
+            }
+        }
+        self.last_report = Some(report_sequence);
         for entry in report.entries() {
-            let Some(sent) = self.sent.take(entry.transport_sequence) else {
+            let Some((index, sent, path_sequence)) = self.take_departure(entry, now) else {
                 continue;
             };
-            self.round_trip.observe(Duration::from_micros(u64::from(
-                now.wire_micros().elapsed_since(sent.departure),
-            )));
-            self.congestion.observe(
+            let Some(link) = self.links_mut().nth(index) else {
+                continue;
+            };
+            // A round trip is one path out and the report's path back, so a multipath sample
+            // counts only when both are the same path.
+            if !multipath || link.id == report_path {
+                link.round_trip.observe(Duration::from_micros(u64::from(
+                    now.wire_micros().elapsed_since(sent.departure),
+                )));
+            }
+            link.congestion.observe(
                 AckedPacket {
                     departure: sent.departure,
                     arrival: entry.arrival,
@@ -463,48 +540,99 @@ impl PeerSession {
                 },
                 now,
             );
+            if multipath {
+                link.note_delivered(path_sequence);
+            }
         }
 
-        // The peer's own measurement, not ours: a gap it recovered by asking us to resend is
-        // invisible from this side, and that is exactly the loss the repair policy must price.
-        self.quality.loss_rate = LossRate::from_per_mille(report.loss_per_mille());
-        self.quality.round_trip = self.round_trip.best();
-        self.pacer.set_rate(self.congestion.pacing_rate());
+        if per_path_loss {
+            for link in self.links_mut() {
+                link.settle_after_feedback(None);
+            }
+        } else {
+            // The peer's own measurement, not ours: a gap it recovered by asking us to resend is
+            // invisible from this side, and that is exactly the loss the repair policy must price.
+            let peer_loss = LossRate::from_per_mille(report.loss_per_mille());
+            self.primary.settle_after_feedback(Some(peer_loss));
+        }
         self.emit_rate_actions();
     }
 
+    /// Finds which path sent a reported packet. After the transport sequence wraps, an old
+    /// record with the same number can wait on a quiet path, so the youngest record wins.
+    fn take_departure(
+        &mut self,
+        entry: FeedbackEntry,
+        now: Instant,
+    ) -> Option<(usize, SentPacket, SequenceNumber)> {
+        let age = |packet: &SentPacket| now.wire_micros().elapsed_since(packet.departure);
+        let mut found: Option<(usize, SentPacket, SequenceNumber)> = None;
+        for (index, link) in self.links_mut().enumerate() {
+            let Some((packet, path_sequence)) = link.take_departure(entry.transport_sequence)
+            else {
+                continue;
+            };
+            if found.is_none_or(|(_, best, _)| age(&packet) < age(&best)) {
+                found = Some((index, packet, path_sequence));
+            }
+        }
+        found
+    }
+
+    fn report_went_missing(&self, report_sequence: SequenceNumber) -> bool {
+        self.last_report
+            .is_some_and(|last| last.distance_to(report_sequence) > 1)
+    }
+
+    /// Divides each path's estimate between the streams that send on it.
     fn emit_rate_actions(&mut self) {
-        let sending_video = |stream: &&MediaStream| {
-            stream.kind() == MediaKind::Video && stream.config().role.sends()
-        };
-        let reserved_bits_per_second = self
-            .streams
-            .media()
-            .filter(|stream| stream.config().role.sends())
-            .filter_map(MediaStream::reserved_bitrate)
-            .map(|rate| u64::from(rate.bits_per_second()))
-            .sum();
-        let reserves_data_share = self.streams.iter().any(|channel| {
-            matches!(channel, StreamChannel::Reliable(reliable) if reliable.key().class == StreamClass::Data)
-        });
-        let video_streams =
-            u32::try_from(self.streams.media().filter(sending_video).count()).unwrap_or(u32::MAX);
-        let budget = MediaBudget {
-            estimate: self.congestion.target_bitrate(),
-            reserved_bits_per_second,
-            reserves_data_share,
-            video_streams,
-        };
-        for stream in self.streams.media().filter(sending_video) {
-            let repair = stream.repair_rate();
-            self.actions.push_back(Action::SetTargetBitrate {
-                stream: stream.key(),
-                bitrate: budget.encoder_target(repair),
+        let primary = self.primary.id;
+        for link in core::iter::once(&self.primary).chain(&self.secondaries) {
+            let on_link = |key: StreamKey| {
+                let path = assigned_path(&self.assignments, key)
+                    .filter(|path| self.secondaries.iter().any(|link| link.id == *path))
+                    .unwrap_or(primary);
+                path == link.id
+            };
+            let sending_video = |stream: &&MediaStream| {
+                stream.kind() == MediaKind::Video
+                    && stream.config().role.sends()
+                    && on_link(stream.key())
+            };
+            let reserved_bits_per_second = self
+                .streams
+                .media()
+                .filter(|stream| stream.config().role.sends() && on_link(stream.key()))
+                .filter_map(MediaStream::reserved_bitrate)
+                .map(|rate| u64::from(rate.bits_per_second()))
+                .sum();
+            let reserves_data_share = self.streams.iter().any(|channel| {
+                matches!(channel, StreamChannel::Reliable(reliable)
+                    if reliable.key().class == StreamClass::Data && on_link(reliable.key()))
             });
-            self.actions.push_back(Action::SetFrameByteBudget {
-                stream: stream.key(),
-                bytes: frame_byte_budget(budget.video_share(), stream.config().frame_rate, repair),
-            });
+            let video_streams = u32::try_from(self.streams.media().filter(sending_video).count())
+                .unwrap_or(u32::MAX);
+            let budget = MediaBudget {
+                estimate: link.congestion.target_bitrate(),
+                reserved_bits_per_second,
+                reserves_data_share,
+                video_streams,
+            };
+            for stream in self.streams.media().filter(sending_video) {
+                let repair = stream.repair_rate();
+                self.actions.push_back(Action::SetTargetBitrate {
+                    stream: stream.key(),
+                    bitrate: budget.encoder_target(repair),
+                });
+                self.actions.push_back(Action::SetFrameByteBudget {
+                    stream: stream.key(),
+                    bytes: frame_byte_budget(
+                        budget.video_share(),
+                        stream.config().frame_rate,
+                        repair,
+                    ),
+                });
+            }
         }
     }
 
@@ -536,10 +664,12 @@ impl PeerSession {
         path: PathId,
         now: Instant,
     ) {
-        if header.flags.contains(PacketFlags::PATH_CHALLENGE)
-            && let Some(switched) = self.path.on_challenge_ack(path, ack.token)
-        {
-            self.switch_path(switched);
+        if header.flags.contains(PacketFlags::PATH_CHALLENGE) {
+            match self.path.confirm(path, ack.token) {
+                Some(PathConfirmation::Switched(switched)) => self.switch_path(switched),
+                Some(PathConfirmation::Added(added)) => self.on_path_added(added, now),
+                None => {}
+            }
         }
         let Some(probe) = self.take_pending_probe(ack.token) else {
             return;
@@ -547,14 +677,23 @@ impl PeerSession {
         let turnaround = Duration::from_micros(u64::from(
             ack.ack_departure.elapsed_since(ack.probe_arrival),
         ));
-        self.round_trip.observe(
-            now.saturating_elapsed_since(probe.sent_at)
-                .saturating_sub(turnaround),
-        );
-        self.quality.round_trip = self.round_trip.best();
-        if self
-            .clock
-            .observe(probe.sent_at, ack.probe_arrival, ack.ack_departure, now)
+        let sample = now
+            .saturating_elapsed_since(probe.sent_at)
+            .saturating_sub(turnaround);
+        let multipath = self.is_multipath();
+        let link = if multipath {
+            self.link_by_id_mut(path)
+        } else {
+            Some(&mut self.primary)
+        };
+        if let Some(link) = link {
+            link.observe_round_trip(sample);
+        }
+        // Each path has its own one-way delays, so only the active path feeds the clock.
+        if (!multipath || path == self.path.active())
+            && self
+                .clock
+                .observe(probe.sent_at, ack.probe_arrival, ack.ack_departure, now)
         {
             self.actions.push_back(Action::PeerClockUpdated {
                 offset_micros: self.clock.offset_micros(now),
@@ -563,17 +702,10 @@ impl PeerSession {
         }
     }
 
-    /// A new path starts from scratch: its capacity has nothing to do with the old one's.
+    /// The single path moved: its capacity has nothing to do with the old one's.
     fn switch_path(&mut self, path: PathId) {
-        self.congestion = CongestionController::new(
-            self.config.initial_bitrate,
-            self.config.min_bitrate,
-            self.config.max_bitrate,
-        );
-        self.sent.clear();
-        self.round_trip = RoundTripFilter::new();
-        self.quality.round_trip = Duration::ZERO;
-        self.pacer.set_rate(self.congestion.pacing_rate());
+        self.primary.migrate(path, &self.config);
+        self.path_set_version = self.path_set_version.wrapping_add(1);
         self.actions.push_back(Action::PathChanged(path));
         self.emit_rate_actions();
     }
@@ -666,10 +798,12 @@ impl PeerSession {
         if self.liveness.take_probe_due(now) {
             let token = self.take_probe_token();
             self.send_probe(self.path.active(), PacketFlags::empty(), token, now)?;
+            self.probe_secondaries(now)?;
         }
-        if let Some(challenge) = self.path.poll(now) {
+        while let Some(challenge) = self.path.poll(now) {
             self.send_challenge(challenge, now)?;
         }
+        self.retire_silent_paths(now);
         self.release_paced(now)?;
         if let Some(deadline) = self.next_timeout(now) {
             self.actions.push_back(Action::ArmTimer(deadline));
@@ -679,11 +813,11 @@ impl PeerSession {
 
     fn service_streams(&mut self, now: Instant) -> Result<(), CoreError> {
         let mut outlets = Outlets {
-            pacer: &mut self.pacer,
+            primary: &mut self.primary,
+            secondaries: &mut self.secondaries,
+            assignments: &self.assignments,
             actions: &mut self.actions,
             keyframe_requests: &mut self.keyframe_requests,
-            active_path: self.path.active(),
-            round_trip: self.quality.round_trip,
         };
         for channel in self.streams.iter_mut() {
             service_channel(channel, &mut outlets, now)?;
@@ -701,32 +835,23 @@ impl PeerSession {
             }
         }
         let mut outlets = Outlets {
-            pacer: &mut self.pacer,
+            primary: &mut self.primary,
+            secondaries: &mut self.secondaries,
+            assignments: &self.assignments,
             actions: &mut self.actions,
             keyframe_requests: &mut self.keyframe_requests,
-            active_path: self.path.active(),
-            round_trip: self.quality.round_trip,
         };
         service_channel(control, &mut outlets, now)
     }
 
     fn release_paced(&mut self, now: Instant) -> Result<(), CoreError> {
-        while let Some((_, mut datagram)) = self.pacer.poll_departure(now) {
-            let mut header = *datagram.header();
-            header.departure = now.wire_micros();
-            datagram.rewrite_header(&header)?;
-            let transport_sequence = self.transport_sequence;
-            datagram.stamp_transport_sequence(transport_sequence)?;
-            self.transport_sequence = transport_sequence.next();
-            self.sent.record(SentPacket {
-                transport_sequence,
-                departure: header.departure,
-                byte_len: u32::try_from(datagram.byte_len()).unwrap_or(u32::MAX),
-            });
-            self.actions.push_back(Action::Transmit {
-                path: self.path.active(),
-                datagram,
-            });
+        let mut departures = Departures {
+            transport_sequence: &mut self.transport_sequence,
+            actions: &mut self.actions,
+        };
+        departures.release(&mut self.primary, now)?;
+        for link in &mut self.secondaries {
+            departures.release(link, now)?;
         }
         Ok(())
     }
@@ -736,6 +861,45 @@ impl PeerSession {
         self.next_probe_token = token.wrapping_add(1).max(1);
         token
     }
+}
+
+/// The session state every paced release writes to.
+struct Departures<'a> {
+    transport_sequence: &'a mut SequenceNumber,
+    actions: &'a mut VecDeque<Action>,
+}
+
+impl Departures<'_> {
+    /// Stamps and sends whatever `link`'s pacer releases now. Transport sequences are one space
+    /// across paths, so the peer's single report covers them all.
+    fn release(&mut self, link: &mut PathLink, now: Instant) -> Result<(), CoreError> {
+        while let Some((_, mut datagram)) = link.pacer.poll_departure(now) {
+            let mut header = *datagram.header();
+            header.departure = now.wire_micros();
+            datagram.rewrite_header(&header)?;
+            let transport_sequence = *self.transport_sequence;
+            datagram.stamp_transport_sequence(transport_sequence)?;
+            *self.transport_sequence = transport_sequence.next();
+            let packet = SentPacket {
+                transport_sequence,
+                departure: header.departure,
+                byte_len: u32::try_from(datagram.byte_len()).unwrap_or(u32::MAX),
+            };
+            link.record_departure(packet, now);
+            self.actions.push_back(Action::Transmit {
+                path: link.id,
+                datagram,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn assigned_path(assignments: &[(StreamKey, PathId)], key: StreamKey) -> Option<PathId> {
+    assignments
+        .iter()
+        .find(|(assigned, _)| *assigned == key)
+        .map(|(_, path)| *path)
 }
 
 fn service_channel(
@@ -748,7 +912,7 @@ fn service_channel(
             let key = stream.key();
             stream.poll(now);
             for datagram in stream.drain_outgoing() {
-                outlets.route(key.class, datagram);
+                outlets.route(key, datagram);
             }
             while let Some(frame) = stream.poll_present(now) {
                 outlets
@@ -762,11 +926,13 @@ fn service_channel(
         StreamChannel::Reliable(channel) => {
             let key = channel.key();
             let lane = PacerLane::for_class(key.class);
-            while outlets.pacer.queued_datagrams(lane) < PeerSession::RELIABLE_LANE_DEPTH {
-                let Some(datagram) = channel.poll_transmit(now, outlets.round_trip)? else {
+            let link = outlets.link(key);
+            let round_trip = link.quality.round_trip;
+            while link.pacer.queued_datagrams(lane) < PeerSession::RELIABLE_LANE_DEPTH {
+                let Some(datagram) = channel.poll_transmit(now, round_trip)? else {
                     break;
                 };
-                outlets.pacer.enqueue(lane, datagram);
+                link.pacer.enqueue(lane, datagram);
             }
             while let Some(message) = channel.poll_delivery() {
                 if key == StreamKey::CONTROL && SessionControl::is_reserved(message.filled()) {
@@ -789,7 +955,7 @@ fn service_channel(
             let key = channel.key();
             channel.poll(now)?;
             for datagram in channel.drain_outgoing() {
-                outlets.route(key.class, datagram);
+                outlets.route(key, datagram);
             }
             while let Some(delivery) = channel.poll_delivery() {
                 outlets.actions.push_back(match delivery {

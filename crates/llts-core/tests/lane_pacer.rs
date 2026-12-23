@@ -88,3 +88,29 @@ fn data_is_held_to_its_share_under_video_load() {
         "data took {share} % of {total} departures"
     );
 }
+
+#[test]
+fn a_held_lane_waits_while_the_others_go_on() {
+    let mut pacer = LanePacer::new(Bitrate::STANDARD, 1 << 22);
+    let mut pool = datagrams(2).into_iter();
+    let start = Instant::SESSION_START;
+    let until = start.saturating_add(Duration::from_millis(30));
+    pacer.hold_lane(PacerLane::Video, until);
+    pacer.enqueue(PacerLane::Video, pool.next().unwrap());
+    pacer.enqueue(PacerLane::Audio, pool.next().unwrap());
+    assert!(pacer.queued_bytes() > 0);
+    assert!(pacer.backlog_time() > Duration::ZERO);
+
+    assert_eq!(
+        pacer.poll_departure(start).map(|(lane, _)| lane),
+        Some(PacerLane::Audio)
+    );
+    assert_eq!(pacer.next_departure(start), Some(until));
+    let just_before = until.saturating_sub(Duration::from_micros(1));
+    assert!(pacer.poll_departure(just_before).is_none());
+    assert_eq!(
+        pacer.poll_departure(until).map(|(lane, _)| lane),
+        Some(PacerLane::Video)
+    );
+    assert_eq!(pacer.queued_bytes(), 0);
+}

@@ -28,6 +28,25 @@ use crate::state_json::LocalDocument;
 #[derive(Debug)]
 pub(crate) enum Command {
     Stop,
+    AdvertiseL2cap {
+        peer: DeviceId,
+        psm: u8,
+    },
+    CancelFile {
+        peer: DeviceId,
+        id: u32,
+    },
+    SendFile {
+        peer: DeviceId,
+        path: std::path::PathBuf,
+        outcome: SyncSender<std::io::Result<u32>>,
+    },
+    OpenLane {
+        peer: DeviceId,
+        profile: llts_node::multipath::medium::LaneProfile,
+        stream: std::os::unix::net::UnixStream,
+        outcome: SyncSender<std::io::Result<()>>,
+    },
     Node(NodeCommand),
     PublishState {
         topic: Topic,

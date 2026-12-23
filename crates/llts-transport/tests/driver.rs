@@ -250,6 +250,19 @@ fn a_simultaneous_dial_ends_with_exactly_one_session() {
 
     assert_eq!(laptop.connected_peers().count(), 1);
     assert_eq!(phone.connected_peers().count(), 1);
+    let Some(left) = laptop.take_multipath(&phone_key, Default::default()) else {
+        unreachable!()
+    };
+    let Some(right) = phone.take_multipath(&laptop_key, Default::default()) else {
+        unreachable!()
+    };
+    assert_eq!(left.role().peer(), right.role());
+    assert_eq!(left.session_tag(), right.session_tag());
+    assert!(
+        laptop
+            .take_multipath(&phone_key, Default::default())
+            .is_none()
+    );
     assert_eq!(
         laptop_seen.connected, 1,
         "the laptop saw more than one session come up"

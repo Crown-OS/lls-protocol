@@ -48,6 +48,11 @@ impl RateController {
         self.ceiling = ceiling;
     }
 
+    /// Moves the target inside the current bounds at once, instead of at the next observation.
+    pub fn enforce_bounds(&mut self) {
+        self.clamp();
+    }
+
     pub fn observe(&mut self, usage: NetworkUsage, delivered: Bitrate, now: Instant) -> Bitrate {
         if self
             .last_change

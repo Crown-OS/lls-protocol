@@ -56,6 +56,20 @@ impl GapTracker {
         arrival
     }
 
+    /// Records an arrival after a stretch whose reports were lost, without counting the
+    /// sequences in between as lost: nothing says whether they arrived.
+    pub fn skip_to(&mut self, sequence: SequenceNumber) -> Arrival {
+        let arrival = self.window.insert(sequence);
+        if arrival == Arrival::Advanced {
+            self.expected = self.expected.saturating_add(1);
+        }
+        if self.expected >= Self::DECAY_THRESHOLD {
+            self.expected /= 2;
+            self.lost /= 2;
+        }
+        arrival
+    }
+
     pub fn loss_rate(&self) -> LossRate {
         LossRate::observed(u64::from(self.lost), u64::from(self.expected))
     }

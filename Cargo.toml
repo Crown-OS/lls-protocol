@@ -20,6 +20,7 @@ repository = "https://github.com/crown-os/llts-protocol"
 
 [workspace.dependencies]
 llts-core = { path = "crates/llts-core" }
+llts-multipath = { path = "crates/llts-multipath" }
 llts-transport = { path = "crates/llts-transport" }
 llts-signaling = { path = "crates/llts-signaling" }
 llts-node = { path = "crates/llts-node" }

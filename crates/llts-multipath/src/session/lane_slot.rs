@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::crypto::{LaneOpener, LaneSealer};
 use crate::lane::{LaneEstimator, Outbox};
 use crate::medium::{LaneProfile, Medium};
-use crate::object::ObjectId;
+use crate::object::{AttemptId, ObjectId};
 use crate::route::{LaneView, TrafficClass};
 use crate::util::rate::bytes_in;
 use crate::wire::{FrameHeader, LaneId, SliceHeader, TAG_LEN};
@@ -18,9 +18,18 @@ const MAX_SLICE_LEN: usize = 64 * 1024;
 pub(super) struct SliceCursor {
     pub(super) object: ObjectId,
     pub(super) chunk: u32,
+    pub(super) attempt: AttemptId,
     pub(super) offset: usize,
     pub(super) digest: [u8; 32],
     pub(super) data: Arc<[u8]>,
+}
+
+/// A chunk the scheduler gave this lane, not started yet.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct QueuedAttempt {
+    pub(super) object: ObjectId,
+    pub(super) chunk: u32,
+    pub(super) attempt: AttemptId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -57,9 +66,11 @@ pub(super) struct LaneSlot {
     pub(super) estimator: LaneEstimator,
     pub(super) ping: Option<PendingPing>,
     pub(super) next_ping_micros: u64,
+    pub(super) bulk_deadline: Option<u64>,
+    pub(super) bulk_limit_kbps: Option<u32>,
     pub(super) suspect: bool,
     /// Chunks the scheduler gave this lane that have not started yet.
-    pub(super) assigned: VecDeque<(ObjectId, u32)>,
+    pub(super) assigned: VecDeque<QueuedAttempt>,
     pub(super) sending: Option<SliceCursor>,
     pub(super) wake_requested: bool,
     pub(super) frames_sent: u64,
@@ -86,6 +97,8 @@ impl LaneSlot {
             estimator: LaneEstimator::from_profile(&profile),
             ping: None,
             next_ping_micros: now_micros,
+            bulk_deadline: None,
+            bulk_limit_kbps: None,
             suspect: false,
             assigned: VecDeque::new(),
             sending: None,
@@ -103,8 +116,13 @@ impl LaneSlot {
         let frame_room = self.profile.max_frame_len.saturating_sub(
             FrameHeader::LEN + TAG_LEN + SliceHeader::FIXED_LEN + SliceHeader::DIGEST_LEN,
         );
-        let by_rate = usize::try_from(bytes_in(self.estimator.bandwidth_kbps(), target_micros))
-            .unwrap_or(MAX_SLICE_LEN);
+        let by_rate = usize::try_from(bytes_in(
+            self.bulk_limit_kbps
+                .unwrap_or(u32::MAX)
+                .min(self.estimator.bandwidth_kbps()),
+            target_micros,
+        ))
+        .unwrap_or(MAX_SLICE_LEN);
         (by_rate / 1024 * 1024)
             .clamp(MIN_SLICE_LEN, MAX_SLICE_LEN)
             .min(frame_room)

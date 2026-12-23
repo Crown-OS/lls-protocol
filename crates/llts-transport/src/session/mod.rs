@@ -1,5 +1,6 @@
 //! Tying the socket, the handshakes, the packet ciphers and the sans-I/O sessions together.
 
+mod backup;
 mod connection;
 mod driver;
 mod event;

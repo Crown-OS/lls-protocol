@@ -7,7 +7,7 @@
 
 use super::{ControlMessage, Delivery, EndReason};
 use crate::medium::Medium;
-use crate::object::{ObjectId, ObjectOffer};
+use crate::object::{AttemptId, ObjectId, ObjectOffer};
 use crate::wire::LaneId;
 
 #[test]
@@ -28,10 +28,23 @@ fn every_message_round_trips() {
         }),
         ControlMessage::ObjectAck {
             object: ObjectId::new(1),
+            sequence: 7,
             deliveries: vec![Delivery {
                 chunk: 4,
                 lane: LaneId::new(3),
+                attempt: Some(AttemptId::new(9)),
             }],
+            unstored_chunks: 3,
+        },
+        ControlMessage::ObjectAccept {
+            object: ObjectId::new(1),
+            window_chunks: 32,
+            held_pages: 1,
+        },
+        ControlMessage::ObjectHeld {
+            object: ObjectId::new(1),
+            page: 0,
+            bits: vec![0xff; 16],
         },
         ControlMessage::ObjectCancel {
             object: ObjectId::new(1),
@@ -52,11 +65,14 @@ fn an_ack_entry_costs_a_few_bytes() {
         .map(|chunk| Delivery {
             chunk,
             lane: LaneId::new(2),
+            attempt: Some(AttemptId::new(chunk)),
         })
         .collect();
     let ack = ControlMessage::ObjectAck {
         object: ObjectId::new(1),
+        sequence: u32::MAX,
         deliveries,
+        unstored_chunks: 0,
     };
-    assert!(ack.to_bytes().unwrap().len() < 100 * 4);
+    assert!(ack.to_bytes().unwrap().len() < 100 * 6);
 }

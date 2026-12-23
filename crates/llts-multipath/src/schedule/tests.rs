@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use super::{ChunkScheduler, MarginalContributionProbe, ProbeAction};
 use crate::medium::LaneProfile;
-use crate::object::ChunkLayout;
+use crate::object::{AttemptId, ChunkLayout};
 use crate::wire::LaneId;
 
 /// A lane in the simulation: sends its queue one chunk at a time at `kbps`, then the
@@ -19,9 +19,9 @@ struct SimLane {
     profile: LaneProfile,
     kbps: u64,
     rtt_micros: u64,
-    queue: VecDeque<(u32, u32)>,
+    queue: VecDeque<(u32, u32, AttemptId)>,
     busy_until: u64,
-    acks: Vec<(u64, u32)>,
+    acks: Vec<(u64, u32, AttemptId)>,
     alive: bool,
 }
 
@@ -55,29 +55,30 @@ fn run(layout: ChunkLayout, lanes: &mut [SimLane], step_micros: u64) -> Outcome 
         assert!(now < 600_000_000, "the simulation did not finish");
         for lane in lanes.iter_mut() {
             while let Some(assignment) = scheduler.next_assignment(lane.id, now) {
-                lane.queue.push_back((assignment.index, assignment.len));
+                lane.queue
+                    .push_back((assignment.index, assignment.len, assignment.attempt));
             }
-            if lane.alive
-                && lane.busy_until <= now
-                && let Some((index, len)) = lane.queue.pop_front()
+            lane.queue
+                .retain(|(index, _, attempt)| scheduler.is_live(*index, lane.id, *attempt));
+            if lane.busy_until <= now
+                && let Some((index, len, attempt)) = lane.queue.pop_front()
             {
+                scheduler.attempt_started(index, lane.id, attempt, now);
                 let sending = u64::from(len) * 8_000 / lane.kbps;
                 lane.busy_until = now + sending;
-                lane.acks
-                    .push((lane.busy_until + lane.rtt_micros / 2, index));
+                if lane.alive {
+                    lane.acks
+                        .push((lane.busy_until + lane.rtt_micros / 2, index, attempt));
+                }
             }
             let (due, later): (Vec<_>, Vec<_>) =
-                lane.acks.drain(..).partition(|(at, _)| *at <= now);
+                lane.acks.drain(..).partition(|(at, _, _)| *at <= now);
             lane.acks = later;
-            for (_, index) in due {
-                scheduler.on_delivered(index, lane.id, now);
+            for (_, index, attempt) in due {
+                scheduler.on_delivered(index, lane.id, Some(attempt), now);
             }
         }
-        for (index, lane) in scheduler.detect_stalls(now) {
-            if let Some(sim) = lanes.iter_mut().find(|sim| sim.id == lane) {
-                sim.queue.retain(|(queued, _)| *queued != index);
-            }
-        }
+        scheduler.detect_stalls(now);
         now += step_micros;
     }
     let delivered_by = lanes
@@ -152,6 +153,7 @@ fn a_stalled_lane_is_suspect_and_its_chunk_goes_first() {
     scheduler.add_lane(wifi, &LaneProfile::WIFI_STREAM);
 
     let first = scheduler.next_assignment(usb, 0).unwrap();
+    scheduler.attempt_started(first.index, usb, first.attempt, 0);
     let stalled = scheduler.detect_stalls(10_000_000);
     assert_eq!(stalled, vec![(first.index, usb)]);
     assert!(scheduler.next_assignment(usb, 10_000_000).is_none());
@@ -195,7 +197,7 @@ fn the_tail_is_duplicated_onto_a_faster_idle_lane() {
     let held = scheduler.next_assignment(fast, 0).unwrap();
     let other = scheduler.next_assignment(fast, 0);
     assert!(other.is_none(), "an unmeasured lane holds one chunk");
-    scheduler.on_delivered(held.index, fast, 2_000);
+    scheduler.on_delivered(held.index, fast, Some(held.attempt), 2_000);
     let second = scheduler.next_assignment(fast, 2_000).unwrap();
     assert!(!second.duplicate);
     let copy = scheduler.next_assignment(slow, 2_000);
@@ -219,4 +221,136 @@ fn the_probe_parks_a_lane_after_two_harmful_windows() {
         }
     }
     assert!(parked);
+}
+
+#[test]
+fn a_suspended_lane_keeps_the_chunk_it_started_and_gives_back_the_rest() {
+    let layout = ChunkLayout::for_len(16 * MIB).unwrap();
+    let mut scheduler = ChunkScheduler::new(layout);
+    let usb = LaneId::new(1);
+    scheduler.add_lane(usb, &LaneProfile::USB_ACCESSORY);
+    let first = scheduler.next_assignment(usb, 0).unwrap();
+    scheduler.attempt_started(first.index, usb, first.attempt, 100);
+    scheduler.on_delivered(first.index, usb, Some(first.attempt), 4_000);
+    let started = scheduler.next_assignment(usb, 4_000).unwrap();
+    let queued = scheduler.next_assignment(usb, 4_000).unwrap();
+    scheduler.attempt_started(started.index, usb, started.attempt, 4_100);
+    assert_eq!(scheduler.set_suspended(usb, true), vec![queued.index]);
+    assert!(scheduler.is_live(started.index, usb, started.attempt));
+    assert!(!scheduler.is_live(queued.index, usb, queued.attempt));
+}
+
+#[test]
+fn a_late_ack_for_an_old_attempt_does_not_time_the_new_one() {
+    let layout = ChunkLayout::for_len(16 * MIB).unwrap();
+    let mut scheduler = ChunkScheduler::new(layout);
+    let usb = LaneId::new(1);
+    scheduler.add_lane(usb, &LaneProfile::USB_ACCESSORY);
+    let old = scheduler.next_assignment(usb, 0).unwrap();
+    scheduler.set_available(usb, false);
+    scheduler.set_available(usb, true);
+    let new = scheduler.next_assignment(usb, 0).unwrap();
+    assert_eq!(new.index, old.index);
+    assert_ne!(new.attempt, old.attempt);
+    scheduler.on_delivered(old.index, usb, Some(old.attempt), 10);
+    let stats = scheduler.lane_stats().next().unwrap();
+    assert_eq!(
+        stats.bandwidth_kbps,
+        LaneProfile::USB_ACCESSORY.bandwidth_hint_kbps
+    );
+    assert_eq!(stats.inflight_chunks, 0);
+}
+
+/// A scheduler for an object of `len` bytes whose USB lane has one measurement of 280 Mbit/s.
+fn measured_usb_for(len: u64) -> (ChunkScheduler, LaneId) {
+    let layout = ChunkLayout::for_len(len).unwrap();
+    let mut scheduler = ChunkScheduler::new(layout);
+    let usb = LaneId::new(1);
+    scheduler.add_lane(usb, &LaneProfile::USB_ACCESSORY);
+    let first = scheduler.next_assignment(usb, 0).unwrap();
+    scheduler.attempt_started(first.index, usb, first.attempt, 0);
+    let micros = u64::from(first.len) * 8_000 / 280_000;
+    scheduler.on_delivered(first.index, usb, Some(first.attempt), micros);
+    (scheduler, usb)
+}
+
+fn measured_usb() -> (ChunkScheduler, LaneId) {
+    measured_usb_for(16 * MIB)
+}
+
+#[test]
+fn other_objects_on_a_lane_count_against_its_limit() {
+    let (mut scheduler, usb) = measured_usb();
+    scheduler.set_lane_load(usb, 0, 64 * MIB);
+    assert!(
+        scheduler.next_assignment(usb, 0).is_some(),
+        "each object keeps one chunk on a lane"
+    );
+    assert!(scheduler.next_assignment(usb, 0).is_none());
+    scheduler.set_lane_load(usb, 0, 0);
+    assert!(scheduler.next_assignment(usb, 0).is_some());
+}
+
+#[test]
+fn small_chunks_get_room_next_to_large_ones() {
+    let taken_beside = |other_bytes: u64| {
+        let (mut scheduler, usb) = measured_usb_for(MIB);
+        scheduler.set_lane_load(usb, 0, other_bytes);
+        let mut taken = 0;
+        while scheduler.next_assignment(usb, 0).is_some() {
+            taken += 1;
+        }
+        taken
+    };
+    assert!(
+        taken_beside(4 * MIB) > 1,
+        "4 MiB of large chunks leave room in the lane's byte budget"
+    );
+    assert_eq!(
+        taken_beside(6 * MIB),
+        1,
+        "a full lane still gives each object one chunk"
+    );
+}
+
+#[test]
+fn the_probe_lets_go_when_no_other_lane_works() {
+    let layout = ChunkLayout::for_len(16 * MIB).unwrap();
+    let mut scheduler = ChunkScheduler::new(layout);
+    let usb = LaneId::new(1);
+    let wifi = LaneId::new(2);
+    scheduler.add_lane(usb, &LaneProfile::USB_ACCESSORY);
+    scheduler.add_lane(wifi, &LaneProfile::WIFI_STREAM);
+    scheduler.set_suspended(wifi, true);
+    assert!(!scheduler.lift_probe_holds());
+    scheduler.remove_lane(usb);
+    assert!(scheduler.next_assignment(wifi, 0).is_none());
+    assert!(scheduler.lift_probe_holds());
+    assert!(scheduler.next_assignment(wifi, 0).is_some());
+}
+
+#[test]
+fn the_window_caps_distinct_chunks_out() {
+    let (mut scheduler, usb) = measured_usb();
+    scheduler.set_window(2);
+    let first = scheduler.next_assignment(usb, 0).unwrap();
+    assert!(scheduler.next_assignment(usb, 0).is_some());
+    assert!(
+        scheduler.next_assignment(usb, 0).is_none(),
+        "the lane has room, the window does not"
+    );
+    scheduler.on_delivered(first.index, usb, Some(first.attempt), 4_000);
+    assert!(scheduler.next_assignment(usb, 4_000).is_some());
+}
+
+#[test]
+fn a_chunk_overdue_on_a_lane_does_not_go_back_to_it() {
+    let (mut scheduler, usb) = measured_usb();
+    let late = scheduler.next_assignment(usb, 0).unwrap();
+    scheduler.attempt_started(late.index, usb, late.attempt, 0);
+    scheduler.detect_stalls(10_000_000);
+    scheduler.observe_rtt(usb, 500);
+    let next = scheduler.next_assignment(usb, 10_000_000).unwrap();
+    assert_ne!(next.index, late.index);
+    assert!(scheduler.is_live(late.index, usb, late.attempt));
 }

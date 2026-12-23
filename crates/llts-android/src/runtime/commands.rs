@@ -16,6 +16,51 @@ impl EventLoop {
     pub(super) fn execute(&mut self, command: Command) -> Flow {
         let outcome = match command {
             Command::Stop => return Flow::Stop,
+            Command::AdvertiseL2cap { peer, psm } => {
+                if let Some(files) = &self.files {
+                    files.advertise_l2cap(&peer, psm);
+                }
+                Ok(())
+            }
+            Command::CancelFile { peer, id } => {
+                if let Some(files) = &self.files
+                    && let Err(error) = files.cancel(&peer, id)
+                {
+                    self.report(&error);
+                }
+                Ok(())
+            }
+            Command::SendFile {
+                peer,
+                path,
+                outcome,
+            } => {
+                let result = match self.files.as_mut().filter(|files| files.ready(&peer)) {
+                    Some(files) => files.send(&peer, &path),
+                    None => Ok(0),
+                };
+                if let Err(std::sync::mpsc::SendError(Ok(id))) = outcome.send(result)
+                    && id != 0
+                    && let Some(files) = &self.files
+                {
+                    let _ = files.cancel(&peer, id);
+                }
+                Ok(())
+            }
+            Command::OpenLane {
+                peer,
+                profile,
+                stream,
+                outcome,
+            } => {
+                let result = self
+                    .files
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+                    .and_then(|files| files.attach(&peer, profile, stream));
+                let _ = outcome.send(result);
+                Ok(())
+            }
             Command::PublishState { topic, document } => self.publish_state(topic, &document),
             Command::SendApplication {
                 peer,

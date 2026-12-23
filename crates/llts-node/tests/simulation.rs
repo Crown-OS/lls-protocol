@@ -1457,3 +1457,21 @@ fn a_peer_focus_orders_the_next_local_stamp_after_it() {
     let now = sim.now();
     assert!(sim.nodes[LAPTOP].node.stamp(now) > ahead);
 }
+
+#[test]
+fn a_radio_address_can_only_be_matched_to_a_known_linked_beacon() -> Result<(), &'static str> {
+    let mut sim = paired();
+    let phone = sim.id(PHONE);
+    let beacon = sim.nodes[PHONE]
+        .advertised
+        .iter()
+        .find(|b| matches!(b, Beacon::Linked(_)))
+        .copied()
+        .ok_or("no linked beacon")?;
+    assert_eq!(sim.nodes[LAPTOP].node.advertised_peer(&beacon), Some(phone));
+    let mut unrelated = laptop_and_phone();
+    assert_eq!(unrelated.nodes[LAPTOP].node.advertised_peer(&beacon), None);
+    sim.app(LAPTOP, AppCommand::Forget { peer: phone });
+    assert_eq!(sim.nodes[LAPTOP].node.advertised_peer(&beacon), None);
+    Ok(())
+}

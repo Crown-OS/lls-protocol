@@ -52,13 +52,12 @@ impl MultipathSession {
 
     /// Joins a connected medium to the session as `lane`.
     ///
-    /// The lane must be [`LaneId::FIRST`], one this end invited, or one the peer invited. Its
-    /// first outgoing frame is the hello, and it accepts nothing from the peer before the peer's
-    /// hello.
-    pub fn attach_lane(
+    /// Both peers have proved the connection transcript. The first sealed frame is a hello.
+    pub(super) fn install_lane(
         &mut self,
         lane: LaneId,
         profile: LaneProfile,
+        keys: &crate::crypto::SessionSecret,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
         if self.retired.contains(&lane) {
@@ -70,42 +69,58 @@ impl MultipathSession {
         if self.lanes.contains_key(&lane) {
             return Err(MultipathError::LaneAlreadyIssued(lane));
         }
-        let sealer = LaneSealer::new(&self.secret.lane_key(self.role, lane), lane);
+        let sealer = LaneSealer::new(&keys.lane_key(self.role, lane), lane);
         let opener = LaneOpener::new(
-            &self.secret.lane_key(self.role.peer(), lane),
+            &keys.lane_key(self.role.peer(), lane),
             lane,
             profile.delivery,
         );
         self.lanes
             .insert(lane, LaneSlot::new(profile, sealer, opener, now_micros));
-        if profile.carries_bulk() {
-            for object in self.outgoing.values_mut() {
-                object.scheduler.add_lane(lane, &profile);
-            }
-        }
-        while let Some(held) = self.held_control.pop_front() {
-            self.enqueue(
-                lane,
-                OutgoingFrame::new(FrameKind::Control, TrafficClass::Control, &held),
-            );
+        self.drain_held(now_micros);
+        if let Err(error) = self.bulk_lane_attached(now_micros) {
+            self.detach_lane(lane);
+            return Err(error);
         }
         self.wake(lane);
         self.wake_bulk_lanes();
         Ok(())
     }
 
+    /// Use every live ordered medium for the small control packets that keep a parent
+    /// connection alive during a UDP outage. The parent filters duplicate packets.
+    pub fn send_backup_control(&mut self, packet: &[u8]) {
+        let frame = OutgoingFrame::new(FrameKind::Packet, TrafficClass::Control, packet);
+        let lanes: Vec<_> = self
+            .lanes
+            .iter()
+            .filter(|(_, slot)| {
+                !slot.closing && slot.profile.is_ordered() && slot.profile.carries_control()
+            })
+            .map(|(lane, _)| *lane)
+            .collect();
+        for lane in lanes {
+            self.enqueue(lane, frame.clone());
+        }
+    }
+
     /// Tells the peer this lane is going away, so it stops routing to it.
     pub fn close_lane(&mut self, lane: LaneId) {
-        let Ok(bytes) = (ControlMessage::LaneClosing { lane }).to_bytes() else {
+        let Some(slot) = self.lanes.get_mut(&lane) else {
             return;
         };
-        if let Some(slot) = self.lanes.get_mut(&lane) {
-            slot.closing = true;
+        if slot.closing {
+            return;
         }
-        self.enqueue(
-            lane,
-            OutgoingFrame::new(FrameKind::Control, TrafficClass::Control, &bytes),
-        );
+        // Reserve one final frame even if normal control traffic filled its budget.
+        if let Ok(bytes) = (ControlMessage::LaneClosing { lane }).to_bytes() {
+            slot.closing = true;
+            slot.outbox.push(
+                OutgoingFrame::new(FrameKind::Control, TrafficClass::Control, &bytes),
+                0,
+            );
+            self.wake(lane);
+        }
     }
 
     /// Forgets a lane whose connection ended. Its chunks go to the other lanes at once.
@@ -134,6 +149,9 @@ impl MultipathSession {
     /// Sends again, on another lane, a control frame that a dead lane did not write. Pings and
     /// pongs measure the lane they were queued on, so they go with it.
     fn reroute_control(&mut self, frame: &OutgoingFrame) {
+        if frame.kind != FrameKind::Control {
+            return;
+        }
         let body = frame.frame.get(FrameHeader::LEN..).unwrap_or_default();
         match ControlMessage::parse(body) {
             Ok(ControlMessage::Ping { .. } | ControlMessage::Pong { .. }) | Err(_) => {}
@@ -153,6 +171,9 @@ impl MultipathSession {
         let Some(slot) = self.lanes.get_mut(&lane) else {
             return Ok(None);
         };
+        if !slot.profile.is_ordered() && slot.sealer.frames_sealed() >= 1 << 31 {
+            return Err(MultipathError::NonceSpaceExhausted(lane));
+        }
         if !slot.hello_sent {
             let hello = slot.sealer.seal_hello(&tag)?;
             slot.hello_sent = true;
@@ -168,9 +189,12 @@ impl MultipathSession {
                 slot.sealer
                     .seal(outgoing.kind, outgoing.class, &mut outgoing.frame)?;
                 slot.count_sent(outgoing.frame.len());
+                if outgoing.class == TrafficClass::Control && !self.held_control.is_empty() {
+                    self.drain_held(now_micros);
+                }
                 Ok(Some(outgoing.frame))
             }
-            Some(Turn::Bulk) => self.next_slice(lane),
+            Some(Turn::Bulk) => self.next_slice(lane, now_micros),
             None => {
                 slot.wake_requested = false;
                 Ok(None)

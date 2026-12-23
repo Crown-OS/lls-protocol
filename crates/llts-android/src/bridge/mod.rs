@@ -7,6 +7,7 @@
 
 pub mod discovery;
 pub mod features;
+pub mod files;
 pub mod lifecycle;
 pub mod media;
 pub mod pairing;
@@ -33,7 +34,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Every `Llts.native*` method this library exports, in the order `Llts.kt` declares them.
-    const EXPORTED_NATIVE_METHODS: [&str; 22] = [
+    const EXPORTED_NATIVE_METHODS: [&str; 26] = [
         "nativeStart",
         "nativeStop",
         "nativeNextEvent",
@@ -56,13 +57,18 @@ mod tests {
         "nativeAttachDecoderSurface",
         "nativeDetachSurface",
         "nativeSendSignal",
+        "nativeSendFile",
+        "nativeCancelFile",
+        "nativeOpenLane",
+        "nativeAdvertisePsm",
     ];
 
     const SYMBOL_PREFIX: &str = "fn Java_com_crownos_link_llts_Llts_";
 
-    const SOURCES: [&str; 7] = [
+    const SOURCES: [&str; 8] = [
         include_str!("discovery.rs"),
         include_str!("features.rs"),
+        include_str!("files.rs"),
         include_str!("lifecycle.rs"),
         include_str!("media.rs"),
         include_str!("pairing.rs"),

@@ -38,6 +38,9 @@ pub enum CoreError {
     #[error("no open stream matches identifier {stream:#010x}")]
     UnknownStream { stream: u32 },
 
+    #[error("path {path} is not a validated path of this session")]
+    UnknownPath { path: u8 },
+
     #[error("a {class} stream cannot carry a {kind} packet")]
     StreamClassMismatch {
         class: &'static str,

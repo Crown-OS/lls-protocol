@@ -1,87 +1,16 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use crate::MultipathError;
-use crate::control::{ControlMessage, Delivery, EndReason};
-use crate::object::{
-    ChunkLayout, MAX_METADATA_LEN, ObjectId, ObjectOffer, ResumeState, chunk_digest,
-};
-use crate::route::TrafficClass;
-use crate::schedule::ProbeAction;
-use crate::session::incoming::PartialChunk;
-use crate::session::lane_slot::SliceCursor;
+use crate::control::{ControlMessage, EndReason};
+use crate::crypto::Role;
+use crate::object::ObjectId;
+use crate::schedule::{DeliveryCounter, LaneEstimate, MarginalContributionProbe, ProbeAction};
+use crate::session::lane_slot::LaneSlot;
 use crate::session::outgoing::{OutgoingObject, OutgoingState};
 use crate::session::{MultipathSession, ObjectDirection, ObjectOutcome, Output};
-use crate::wire::{FrameHeader, FrameKind, LaneId, SliceHeader};
+use crate::wire::LaneId;
 
 impl MultipathSession {
-    /// Offers an object of `total_len` bytes. `metadata` is the application's description of
-    /// it, opaque here. `root` is its BLAKE3 hash if already known.
-    ///
-    /// Nothing is read until the peer accepts: there is no pre-pass over the object. Each chunk
-    /// is hashed as it is read for sending, and the root follows once every chunk has been read.
-    pub fn offer_object(
-        &mut self,
-        total_len: u64,
-        metadata: Vec<u8>,
-        root: Option<[u8; 32]>,
-        now_micros: u64,
-    ) -> Result<ObjectId, MultipathError> {
-        if metadata.len() > MAX_METADATA_LEN {
-            return Err(MultipathError::MetadataTooLong(metadata.len()));
-        }
-        let layout = ChunkLayout::for_len(total_len)?;
-        let object = ObjectId::new(self.next_object);
-        self.next_object = self
-            .next_object
-            .checked_add(2)
-            .ok_or(MultipathError::ObjectIdsExhausted)?;
-        let offer = ObjectOffer {
-            object,
-            total_len,
-            chunk_len: layout.chunk_len(),
-            root,
-            metadata,
-        };
-        self.send_control(&ControlMessage::ObjectOffer(offer.clone()), now_micros)?;
-        self.outgoing
-            .insert(object, OutgoingObject::new(offer, layout, now_micros));
-        Ok(object)
-    }
-
-    /// Accepts an offered object, continuing from `resume` if an earlier attempt left one.
-    pub fn accept_object(
-        &mut self,
-        object: ObjectId,
-        resume: Option<&ResumeState>,
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        let incoming = self
-            .incoming
-            .get_mut(&object)
-            .ok_or(MultipathError::UnknownObject(object))?;
-        incoming.accepted = true;
-        let held = resume
-            .filter(|state| incoming.resume_from(state))
-            .map(|_| incoming.bitmap.to_bytes());
-        self.send_control(&ControlMessage::ObjectAccept { object, held }, now_micros)?;
-        self.try_finish_incoming(object, now_micros)
-    }
-
-    pub fn decline_object(
-        &mut self,
-        object: ObjectId,
-        reason: EndReason,
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        self.incoming
-            .remove(&object)
-            .ok_or(MultipathError::UnknownObject(object))?;
-        let decline = ControlMessage::ObjectDecline { object, reason };
-        self.send_control(&decline, now_micros)?;
-        self.remember_finished(object, decline);
-        Ok(())
-    }
-
     /// Gives up on an object in either direction. Outgoing and incoming objects are numbered
     /// apart, so `direction` says which.
     pub fn cancel_object(
@@ -92,435 +21,107 @@ impl MultipathSession {
         now_micros: u64,
     ) -> Result<(), MultipathError> {
         let known = match direction {
-            ObjectDirection::Outgoing => self.outgoing.remove(&object).is_some(),
-            ObjectDirection::Incoming => self.incoming.remove(&object).is_some(),
+            ObjectDirection::Outgoing => self.outgoing.contains_key(&object),
+            ObjectDirection::Incoming => self.incoming.contains_key(&object),
         };
         if !known {
             return Err(MultipathError::UnknownObject(object));
         }
         let cancel = ControlMessage::ObjectCancel { object, reason };
-        self.send_control(&cancel, now_micros)?;
-        if direction == ObjectDirection::Incoming {
-            self.remember_finished(object, cancel);
+        self.send_cancel(object, reason, now_micros)?;
+        match direction {
+            ObjectDirection::Outgoing => {
+                self.outgoing.remove(&object);
+            }
+            ObjectDirection::Incoming => {
+                self.forget_incoming(object);
+                self.remember_finished(object, cancel);
+            }
         }
         Ok(())
     }
 
-    /// Hands over bytes asked for by [`Output::LoadChunk`].
-    pub fn chunk_loaded(
+    /// Ends an outgoing object for a reason this end found, and tells both the peer and the
+    /// application.
+    pub(super) fn abort_outgoing(
         &mut self,
         object: ObjectId,
-        index: u32,
-        bytes: Vec<u8>,
+        reason: EndReason,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
-        let outgoing = self
-            .outgoing
-            .get_mut(&object)
-            .ok_or(MultipathError::UnknownObject(object))?;
-        let digest = chunk_digest(&outgoing.layout, index, &bytes)?;
-        outgoing.loading.remove(&index);
-        if let Some(slot) = outgoing.digests.get_mut(index as usize)
-            && slot.replace(digest).is_none()
-        {
-            outgoing.missing_digests = outgoing.missing_digests.saturating_sub(1);
-        }
-        if !outgoing.scheduler.bitmap().contains(index) {
-            outgoing.loaded.insert(index, Arc::from(bytes));
-        }
-        self.maybe_send_root(object, now_micros)?;
-        self.wake_bulk_lanes();
-        Ok(())
-    }
-
-    /// What to persist so an incoming object can continue later.
-    pub fn resume_state(&self, object: ObjectId) -> Option<ResumeState> {
-        self.incoming
-            .get(&object)
-            .map(|incoming| incoming.resume_state())
-    }
-
-    /// Makes sure `lane` has a chunk to slice, if it should have one. Returns whether it has.
-    pub(super) fn prepare_bulk(&mut self, lane: LaneId, now_micros: u64) -> bool {
-        let Some(slot) = self.lanes.get_mut(&lane) else {
-            return false;
-        };
-        if !slot.profile.carries_bulk() || slot.closing {
-            return false;
-        }
-        if let Some(cursor) = &slot.sending {
-            let still_needed = self.outgoing.get(&cursor.object).is_some_and(|object| {
-                !object.scheduler.bitmap().contains(cursor.chunk)
-                    && object.state == OutgoingState::Sending
-            });
-            if still_needed {
-                return true;
-            }
-            slot.sending = None;
-        }
-        self.top_up_assignments(lane, now_micros);
-        self.start_next_chunk(lane)
-    }
-
-    /// Pulls work for `lane` from every sending object, smallest remainder first.
-    ///
-    /// Serving the object with the least left first minimises the mean time objects take
-    /// (shortest remaining processing time): a contact photo does not wait behind a video file.
-    fn top_up_assignments(&mut self, lane: LaneId, now_micros: u64) {
-        let Some(slot) = self.lanes.get(&lane) else {
-            return;
-        };
-        let ahead = slot.outbox.bytes_ahead_of(TrafficClass::Data) as u64;
-        let mut order: Vec<(u64, ObjectId)> = self
-            .outgoing
-            .iter()
-            .filter(|(_, object)| object.state == OutgoingState::Sending)
-            .map(|(id, object)| (object.scheduler.remaining_bytes(), *id))
-            .collect();
-        order.sort_unstable();
-        for (_, id) in order {
-            let Some(object) = self.outgoing.get_mut(&id) else {
-                continue;
-            };
-            object.scheduler.set_ahead_bytes(lane, ahead);
-            while let Some(assignment) = object.scheduler.next_assignment(lane, now_micros) {
-                if let Some(slot) = self.lanes.get_mut(&lane) {
-                    slot.assigned.push_back((id, assignment.index));
-                }
-                request_load(object, id, assignment.index, &mut self.outputs);
-            }
-        }
-    }
-
-    /// Starts the first assigned chunk whose bytes are loaded, dropping any no longer needed.
-    fn start_next_chunk(&mut self, lane: LaneId) -> bool {
-        let Some(slot) = self.lanes.get_mut(&lane) else {
-            return false;
-        };
-        slot.assigned.retain(|(id, index)| {
-            self.outgoing.get(id).is_some_and(|object| {
-                object.state == OutgoingState::Sending
-                    && !object.scheduler.bitmap().contains(*index)
-            })
-        });
-        let ready = slot.assigned.iter().position(|(id, index)| {
-            self.outgoing
-                .get(id)
-                .is_some_and(|object| object.loaded.contains_key(index))
-        });
-        let Some((id, index)) = ready.and_then(|position| slot.assigned.remove(position)) else {
-            return false;
-        };
-        let Some(object) = self.outgoing.get(&id) else {
-            return false;
-        };
-        let (Some(data), Some(Some(digest))) = (
-            object.loaded.get(&index),
-            object.digests.get(index as usize),
-        ) else {
-            return false;
-        };
-        slot.sending = Some(SliceCursor {
-            object: id,
-            chunk: index,
-            offset: 0,
-            digest: *digest,
-            data: Arc::clone(data),
-        });
-        true
-    }
-
-    /// Seals the next slice of the chunk `lane` is sending.
-    pub(super) fn next_slice(&mut self, lane: LaneId) -> Result<Option<Vec<u8>>, MultipathError> {
-        let target = self.tuning.slice_target_micros;
-        let Some(slot) = self.lanes.get_mut(&lane) else {
-            return Ok(None);
-        };
-        let slice_len = slot.slice_len(target);
-        let Some(cursor) = slot.sending.as_mut() else {
-            return Ok(None);
-        };
-        let start = cursor.offset;
-        let end = start.saturating_add(slice_len).min(cursor.data.len());
-        let header = SliceHeader {
-            object: cursor.object,
-            chunk: cursor.chunk,
-            offset: u32::try_from(start).unwrap_or(u32::MAX),
-            digest: (start == 0).then_some(cursor.digest),
-        };
-        let payload = cursor.data.get(start..end).unwrap_or_default();
-        let mut frame =
-            Vec::with_capacity(FrameHeader::LEN + header.encoded_len() + payload.len() + 16);
-        frame.resize(FrameHeader::LEN, 0);
-        header.write_into(&mut frame);
-        frame.extend_from_slice(payload);
-        cursor.offset = end;
-        if end >= cursor.data.len() {
-            slot.sending = None;
-        }
-        slot.sealer
-            .seal(FrameKind::Slice, TrafficClass::Bulk, &mut frame)?;
-        slot.count_sent(frame.len());
-        Ok(Some(frame))
-    }
-
-    pub(super) fn on_slice(
-        &mut self,
-        lane: LaneId,
-        body: &[u8],
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        let (header, payload) = SliceHeader::parse(body)?;
-        let first_slice = header.digest.is_some();
-        let Some(incoming) = self.incoming.get_mut(&header.object) else {
-            if first_slice {
-                self.replay_finished(header.object, now_micros)?;
-            }
-            return Ok(());
-        };
-        if !incoming.accepted {
+        if self.outgoing.remove(&object).is_none() {
             return Ok(());
         }
-        incoming.layout.check_index(header.chunk)?;
-        if incoming.storing.contains_key(&header.chunk) {
-            incoming.drop_copies_of(header.chunk);
-            return Ok(());
-        }
-        if incoming.bitmap.contains(header.chunk) {
-            incoming.drop_copies_of(header.chunk);
-            if first_slice {
-                // The sender still thinks this chunk is missing: the first ack went down with
-                // a lane. Acknowledge it again.
-                let delivery = Delivery {
-                    chunk: header.chunk,
-                    lane,
-                };
-                return self.queue_ack(header.object, delivery, now_micros);
-            }
-            return Ok(());
-        }
-        let expected = incoming.layout.len_at(header.chunk).unwrap_or_default() as usize;
-        let key = (header.chunk, lane);
-        if let Some(digest) = header.digest {
-            // An ordered lane sends one chunk at a time, so a new chunk on a lane ends any copy
-            // it left unfinished. This keeps one partial copy for each lane at most.
-            incoming
-                .partial
-                .retain(|(_, copy_lane), _| *copy_lane != lane);
-            incoming.partial.insert(
-                key,
-                PartialChunk {
-                    digest,
-                    bytes: Vec::with_capacity(expected),
-                },
-            );
-        }
-        let Some(copy) = incoming.partial.get_mut(&key) else {
-            return Ok(());
-        };
-        let fits = copy.bytes.len() == header.offset as usize
-            && copy.bytes.len().saturating_add(payload.len()) <= expected;
-        if !fits {
-            incoming.partial.remove(&key);
-            return Ok(());
-        }
-        copy.bytes.extend_from_slice(payload);
-        if copy.bytes.len() < expected {
-            return Ok(());
-        }
-        let Some(copy) = incoming.partial.remove(&key) else {
-            return Ok(());
-        };
-        let digest = chunk_digest(&incoming.layout, header.chunk, &copy.bytes)?;
-        if digest != copy.digest {
-            return Ok(());
-        }
-        incoming.drop_copies_of(header.chunk);
-        incoming.storing.insert(header.chunk, (digest, lane));
-        let offset = incoming
-            .layout
-            .byte_offset(header.chunk)
-            .unwrap_or_default();
-        self.outputs.push_back(Output::StoreChunk {
-            object: header.object,
-            index: header.chunk,
-            offset,
-            bytes: copy.bytes,
-        });
-        Ok(())
-    }
-
-    /// Reports that the bytes of an [`Output::StoreChunk`] are written. Only then does the
-    /// chunk count as held: the sender gets its acknowledgement, the resume state includes it
-    /// and the verdict can use it. If the write fails, cancel the object with
-    /// [`EndReason::StorageFailed`].
-    pub fn chunk_stored(
-        &mut self,
-        object: ObjectId,
-        index: u32,
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        let Some(incoming) = self.incoming.get_mut(&object) else {
-            return Ok(());
-        };
-        let Some((digest, lane)) = incoming.storing.remove(&index) else {
-            return Ok(());
-        };
-        incoming.bitmap.insert(index);
-        if let Some(slot) = incoming.digests.get_mut(index as usize) {
-            *slot = digest;
-        }
-        let len = incoming.layout.len_at(index).unwrap_or_default();
-        incoming.delivered_bytes = incoming.delivered_bytes.saturating_add(u64::from(len));
-        self.outputs.push_back(Output::ObjectProgress {
+        self.finish(
             object,
-            direction: ObjectDirection::Incoming,
-            delivered_bytes: incoming.delivered_bytes,
-            total_bytes: incoming.layout.total_len(),
-        });
-        self.queue_ack(object, Delivery { chunk: index, lane }, now_micros)?;
-        self.try_finish_incoming(object, now_micros)
+            ObjectDirection::Outgoing,
+            ObjectOutcome::Cancelled(reason),
+        );
+        self.send_cancel(object, reason, now_micros)
     }
 
-    fn queue_ack(
+    /// Ends an incoming object for a reason this end found, and tells both the peer and the
+    /// application. The cancel is replayed if the sender keeps asking.
+    pub(super) fn abort_incoming(
         &mut self,
         object: ObjectId,
-        delivery: Delivery,
+        reason: EndReason,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
-        let pending = self.pending_acks.entry(object).or_default();
-        pending.push(delivery);
-        if pending.len() >= self.tuning.ack_batch {
-            return self.flush_acks(now_micros);
-        }
-        if self.ack_due_micros.is_none() {
-            self.ack_due_micros = Some(now_micros.saturating_add(self.tuning.ack_delay_micros));
-        }
-        Ok(())
-    }
-
-    pub(super) fn flush_acks(&mut self, now_micros: u64) -> Result<(), MultipathError> {
-        self.ack_due_micros = None;
-        let pending = std::mem::take(&mut self.pending_acks);
-        for (object, deliveries) in pending {
-            self.send_control(
-                &ControlMessage::ObjectAck { object, deliveries },
-                now_micros,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn on_accept(
-        &mut self,
-        object: ObjectId,
-        held: Option<&[u8]>,
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        let bulk_lanes: Vec<(LaneId, crate::medium::LaneProfile)> = self
-            .lanes
-            .iter()
-            .filter(|(_, slot)| slot.profile.carries_bulk())
-            .map(|(lane, slot)| (*lane, slot.profile))
-            .collect();
-        let outgoing = self
-            .outgoing
-            .get_mut(&object)
-            .ok_or(MultipathError::UnknownObject(object))?;
-        if outgoing.state == OutgoingState::Sending {
+        if !self.forget_incoming(object) {
             return Ok(());
         }
-        outgoing.next_resend_micros = None;
-        if let Some(held) = held {
-            let bitmap = crate::object::ChunkBitmap::from_bytes(held, outgoing.layout.count())?;
-            outgoing.scheduler = crate::schedule::ChunkScheduler::resuming(outgoing.layout, bitmap);
-            for index in 0..outgoing.layout.count() {
-                if outgoing.scheduler.bitmap().contains(index) {
-                    request_load(outgoing, object, index, &mut self.outputs);
-                }
-            }
-        }
-        outgoing.state = OutgoingState::Sending;
-        outgoing
-            .scheduler
-            .set_max_inflight_per_lane(self.tuning.max_inflight_per_lane);
-        outgoing
-            .scheduler
-            .set_max_bulk_lanes(self.tuning.max_bulk_lanes);
-        for (lane, profile) in &bulk_lanes {
-            outgoing.scheduler.add_lane(*lane, profile);
-        }
-        self.maybe_send_root(object, now_micros)?;
-        self.wake_bulk_lanes();
-        Ok(())
-    }
-
-    pub(super) fn on_ack(
-        &mut self,
-        object: ObjectId,
-        deliveries: &[Delivery],
-        now_micros: u64,
-    ) -> Result<(), MultipathError> {
-        let Some(outgoing) = self.outgoing.get_mut(&object) else {
-            return Ok(());
-        };
-        for delivery in deliveries {
-            outgoing
-                .scheduler
-                .on_delivered(delivery.chunk, delivery.lane, now_micros);
-            outgoing.loaded.remove(&delivery.chunk);
-        }
-        if outgoing.scheduler.is_complete() && outgoing.next_resend_micros.is_none() {
-            outgoing.next_resend_micros =
-                Some(now_micros.saturating_add(OutgoingObject::RESEND_MICROS));
-        }
-        let measured: Vec<(LaneId, u32)> = outgoing
-            .scheduler
-            .lane_stats()
-            .filter(|stats| stats.delivered_chunks > 0)
-            .map(|stats| (stats.lane, stats.bandwidth_kbps))
-            .collect();
-        let progress = Output::ObjectProgress {
+        self.finish(
             object,
-            direction: ObjectDirection::Outgoing,
-            delivered_bytes: outgoing.scheduler.delivered_bytes(),
-            total_bytes: outgoing.layout.total_len(),
-        };
-        for (lane, kbps) in measured {
-            if let Some(slot) = self.lanes.get_mut(&lane) {
-                slot.estimator.set_bandwidth(kbps);
-            }
-        }
-        self.outputs.push_back(progress);
-        self.wake_bulk_lanes();
-        Ok(())
+            ObjectDirection::Incoming,
+            ObjectOutcome::Cancelled(reason),
+        );
+        let cancel = ControlMessage::ObjectCancel { object, reason };
+        self.remember_finished(object, cancel);
+        self.send_cancel(object, reason, now_micros)
     }
 
-    pub(super) fn on_root(
+    fn send_cancel(
         &mut self,
         object: ObjectId,
-        root: [u8; 32],
+        reason: EndReason,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
-        if let Some(incoming) = self.incoming.get_mut(&object) {
-            incoming.sender_root.get_or_insert(root);
+        if self.cancellations.len() >= 256 {
+            self.cancellations.pop_first();
         }
-        self.try_finish_incoming(object, now_micros)
+        self.cancellations.insert(
+            object,
+            (
+                reason,
+                now_micros.saturating_add(OutgoingObject::RESEND_MICROS),
+            ),
+        );
+        self.send_control_or_later(&ControlMessage::ObjectCancel { object, reason }, now_micros)
     }
 
-    pub(super) fn on_done(&mut self, object: ObjectId, verified: bool) {
-        let sending = self
-            .outgoing
-            .get(&object)
-            .is_some_and(|outgoing| outgoing.state == OutgoingState::Sending);
-        if sending && self.outgoing.remove(&object).is_some() {
-            let outcome = if verified {
-                ObjectOutcome::Verified
-            } else {
-                ObjectOutcome::Corrupt
-            };
-            self.finish(object, ObjectDirection::Outgoing, outcome);
-        }
+    /// Answers a message about an object this end does not know with a cancel, so the peer
+    /// does not wait for ever for an object this end forgot, for example after a revoke. The
+    /// cancel is sent once per message: the peer only confirms it.
+    pub(super) fn cancel_unknown(
+        &mut self,
+        object: ObjectId,
+        now_micros: u64,
+    ) -> Result<(), MultipathError> {
+        let reason = EndReason::Cancelled;
+        self.send_control_or_later(&ControlMessage::ObjectCancel { object, reason }, now_micros)
+    }
+
+    /// Drops an incoming object that ends without a verdict, with the acknowledgements still
+    /// waiting for it: the sender no longer wants them. Returns whether the object was known.
+    pub(super) fn forget_incoming(&mut self, object: ObjectId) -> bool {
+        self.pending_acks.remove(&object);
+        self.incoming.remove(&object).is_some()
+    }
+
+    /// Whether `object` is one this end numbered, as opposed to the peer.
+    pub(super) fn is_own_object(&self, object: ObjectId) -> bool {
+        object.is_initiators() == (self.role == Role::Initiator)
     }
 
     pub(super) fn finish(
@@ -536,85 +137,179 @@ impl MultipathSession {
         });
     }
 
-    fn maybe_send_root(&mut self, object: ObjectId, now_micros: u64) -> Result<(), MultipathError> {
-        let Some(outgoing) = self.outgoing.get_mut(&object) else {
-            return Ok(());
-        };
-        if outgoing.root_sent || outgoing.state != OutgoingState::Sending {
-            return Ok(());
-        }
-        let Some(root) = outgoing.root() else {
-            return Ok(());
-        };
-        outgoing.root_sent = true;
-        self.send_control(&ControlMessage::ObjectRoot { object, root }, now_micros)
-    }
-
-    fn try_finish_incoming(
+    /// Sends a control message that has its own way back if it is lost: a resend timer, or a
+    /// replay when the peer asks again. A full control queue then only delays it.
+    pub(super) fn send_control_or_later(
         &mut self,
-        object: ObjectId,
+        message: &ControlMessage,
         now_micros: u64,
     ) -> Result<(), MultipathError> {
-        let Some(verified) = self
-            .incoming
-            .get(&object)
-            .and_then(|incoming| incoming.verdict())
-        else {
-            return Ok(());
-        };
-        self.incoming.remove(&object);
-        self.flush_acks(now_micros)?;
-        let done = ControlMessage::ObjectDone { object, verified };
-        self.send_control(&done, now_micros)?;
-        self.remember_finished(object, done);
-        let outcome = if verified {
-            ObjectOutcome::Verified
-        } else {
-            ObjectOutcome::Corrupt
-        };
-        self.finish(object, ObjectDirection::Incoming, outcome);
-        Ok(())
+        match self.send_control(message, now_micros) {
+            Err(MultipathError::Backpressure) => Ok(()),
+            other => other,
+        }
     }
 
-    /// Sends again an offer the peer has not answered, and a root the peer has not answered
-    /// with a verdict.
+    /// Brings every sending object's lanes in line with the session's lanes. This is the one
+    /// place that decides which lanes take bulk work: an attached lane that carries bulk and is
+    /// not closing is in the scheduler, and it takes new work while it answers its pings. The
+    /// scheduler adds its own rules: no stall, not stopped by the probe, best of its radio,
+    /// among the fastest, and room in flight. When the probe stopped the only lanes left, they
+    /// come back and the probe starts again. Returns whether work moved.
+    pub(super) fn sync_bulk_lanes(&mut self, now_micros: u64) -> bool {
+        let known: BTreeMap<LaneId, LaneEstimate> = self
+            .lanes
+            .iter()
+            .map(|(lane, slot)| {
+                let measured = self
+                    .outgoing
+                    .values()
+                    .filter_map(|object| object.scheduler.lane_estimate(*lane))
+                    .max_by_key(|estimate| estimate.delivery);
+                let estimate = measured.unwrap_or(LaneEstimate {
+                    estimator: slot.estimator,
+                    delivery: DeliveryCounter::NONE,
+                });
+                (*lane, estimate)
+            })
+            .collect();
+        let mut taken_back = false;
+        for object in self.outgoing.values_mut() {
+            if !object.is_sending() {
+                continue;
+            }
+            let gone: Vec<LaneId> = object
+                .scheduler
+                .lanes()
+                .filter(|lane| !self.lanes.get(lane).is_some_and(takes_bulk))
+                .collect();
+            for lane in gone {
+                taken_back |= !object.scheduler.remove_lane(lane).is_empty();
+            }
+            for (lane, slot) in self.lanes.iter().filter(|(_, slot)| takes_bulk(slot)) {
+                if object.scheduler.add_lane(*lane, &slot.profile)
+                    && let Some(estimate) = known.get(lane)
+                {
+                    object.scheduler.adopt_estimate(*lane, *estimate);
+                }
+                taken_back |= !object
+                    .scheduler
+                    .set_available(*lane, !slot.suspect)
+                    .is_empty();
+            }
+            if object.scheduler.lift_probe_holds() {
+                object.probe = MarginalContributionProbe::new(now_micros);
+                taken_back = true;
+            }
+        }
+        taken_back
+    }
+
+    /// Gives every object, and the lane itself, what one object just learned about a lane.
+    pub(super) fn share_estimate(&mut self, from: ObjectId, lane: LaneId) {
+        let Some(estimate) = self
+            .outgoing
+            .get(&from)
+            .and_then(|object| object.scheduler.lane_estimate(lane))
+        else {
+            return;
+        };
+        for (id, object) in &mut self.outgoing {
+            if *id != from {
+                object.scheduler.adopt_estimate(lane, estimate);
+            }
+        }
+        if let Some(slot) = self.lanes.get_mut(&lane) {
+            slot.estimator = estimate.estimator;
+        }
+    }
+
+    /// Call when a lane joins. When it is the only lane, every lane before it was lost, and
+    /// control sent on them may be gone with them: the offers, roots, cancels and receive
+    /// credit still waiting for an answer go out on it now, not at their next resend.
+    pub(super) fn bulk_lane_attached(&mut self, now_micros: u64) -> Result<(), MultipathError> {
+        if self.lanes.len() != 1 {
+            return Ok(());
+        }
+        for (_, due) in self.cancellations.values_mut() {
+            *due = now_micros;
+        }
+        for object in self.outgoing.values_mut() {
+            if let Some(due) = &mut object.next_resend_micros {
+                *due = now_micros;
+            }
+        }
+        for incoming in self.incoming.values_mut() {
+            if let Some(due) = &mut incoming.credit_due_micros {
+                *due = now_micros;
+            }
+        }
+        self.service_resends(now_micros)
+    }
+
+    /// Sends again an offer the peer has not answered, a root the peer has not answered with
+    /// a verdict, a cancel the peer has not confirmed, and receive credit the sender may have
+    /// lost. With no lane, the timers move on and nothing is queued.
     pub(super) fn service_resends(&mut self, now_micros: u64) -> Result<(), MultipathError> {
+        let reachable = !self.lanes.is_empty();
+        if reachable {
+            self.refresh_credit(now_micros)?;
+        }
         let mut due = Vec::new();
+        for (&object, (reason, deadline)) in &mut self.cancellations {
+            if *deadline <= now_micros {
+                *deadline = now_micros.saturating_add(OutgoingObject::RESEND_MICROS);
+                if reachable {
+                    due.push(ControlMessage::ObjectCancel {
+                        object,
+                        reason: *reason,
+                    });
+                }
+            }
+        }
         for (id, object) in &mut self.outgoing {
             if object.next_resend_micros.is_none_or(|at| at > now_micros) {
                 continue;
             }
             object.next_resend_micros =
                 Some(now_micros.saturating_add(OutgoingObject::RESEND_MICROS));
-            match object.state {
-                OutgoingState::Offered => {
+            if !reachable {
+                continue;
+            }
+            match &object.state {
+                OutgoingState::Offered | OutgoingState::Collecting(_) => {
                     due.push(ControlMessage::ObjectOffer(object.offer.clone()));
                 }
                 OutgoingState::Sending => {
-                    if let Some(root) = object.root().filter(|_| object.root_sent) {
+                    if let Some(root) = object.root.filter(|_| object.root_sent) {
                         due.push(ControlMessage::ObjectRoot { object: *id, root });
                     }
                 }
             }
         }
         for message in &due {
-            self.send_control(message, now_micros)?;
+            self.send_control_or_later(message, now_micros)?;
         }
         Ok(())
     }
 
-    /// Moves stalled chunks off lanes that have not started them.
+    /// Moves stalled chunks to other lanes, and takes work back from lanes that stopped
+    /// answering.
     pub(super) fn service_stalls(&mut self, now_micros: u64) {
-        let mut any = false;
+        let mut changed = self.sync_bulk_lanes(now_micros);
+        let mut stalled = Vec::new();
         for (id, object) in &mut self.outgoing {
-            for (index, lane) in object.scheduler.detect_stalls(now_micros) {
-                any = true;
-                if let Some(slot) = self.lanes.get_mut(&lane) {
-                    slot.assigned.retain(|entry| *entry != (*id, index));
-                }
+            for (_, lane) in object.scheduler.detect_stalls(now_micros) {
+                stalled.push((*id, lane));
             }
         }
-        if any {
+        stalled.sort_unstable();
+        stalled.dedup();
+        for (object, lane) in &stalled {
+            self.share_estimate(*object, *lane);
+        }
+        changed |= !stalled.is_empty();
+        if changed {
             self.wake_bulk_lanes();
         }
     }
@@ -622,29 +317,26 @@ impl MultipathSession {
     /// Runs each object's marginal-contribution probe.
     pub(super) fn service_probes(&mut self, now_micros: u64) {
         let mut changed = false;
-        for (id, object) in &mut self.outgoing {
-            if object.state != OutgoingState::Sending {
+        for object in self.outgoing.values_mut() {
+            if !object.is_sending() {
                 continue;
             }
             let candidate = object.scheduler.weakest_working_lane();
             let delivered = object.scheduler.delivered_bytes();
-            let taken_back = match object.probe.poll(now_micros, delivered, candidate) {
+            match object.probe.poll(now_micros, delivered, candidate) {
                 ProbeAction::Wait => continue,
                 ProbeAction::SuspendForMeasurement(lane) => {
-                    (lane, object.scheduler.set_suspended(lane, true))
+                    object.scheduler.set_suspended(lane, true);
                 }
-                ProbeAction::Restore(lane) => (lane, object.scheduler.set_suspended(lane, false)),
+                ProbeAction::Restore(lane) => {
+                    object.scheduler.set_suspended(lane, false);
+                }
                 ProbeAction::Park(lane) => {
                     object.scheduler.set_parked(lane, true);
-                    (lane, object.scheduler.set_suspended(lane, false))
+                    object.scheduler.set_suspended(lane, false);
                 }
-            };
-            changed = true;
-            let (lane, chunks) = taken_back;
-            if let Some(slot) = self.lanes.get_mut(&lane) {
-                slot.assigned
-                    .retain(|(object_id, index)| *object_id != *id || !chunks.contains(index));
             }
+            changed = true;
         }
         if changed {
             self.wake_bulk_lanes();
@@ -652,25 +344,6 @@ impl MultipathSession {
     }
 }
 
-fn request_load(
-    object: &mut OutgoingObject,
-    id: ObjectId,
-    index: u32,
-    outputs: &mut std::collections::VecDeque<Output>,
-) {
-    if object.loaded.contains_key(&index) || !object.loading.insert(index) {
-        return;
-    }
-    let (Some(offset), Some(len)) = (
-        object.layout.byte_offset(index),
-        object.layout.len_at(index),
-    ) else {
-        return;
-    };
-    outputs.push_back(Output::LoadChunk {
-        object: id,
-        index,
-        offset,
-        len,
-    });
+const fn takes_bulk(slot: &LaneSlot) -> bool {
+    slot.profile.carries_bulk() && !slot.closing
 }

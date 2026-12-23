@@ -75,3 +75,33 @@ fn the_bitmap_round_trips_and_ignores_bits_past_the_end() {
     assert_eq!(parsed.completed(), 2);
     assert!(parsed.contains(69));
 }
+
+#[test]
+fn a_bitmap_travels_in_pages_that_skip_empty_ones() {
+    let count = 3 * (ChunkBitmap::PAGE_BYTES as u32 * 8) + 100;
+    let mut sent = ChunkBitmap::new(count);
+    for index in [0, 7, count - 1] {
+        sent.insert(index);
+    }
+    assert_eq!(sent.page_count(), 4);
+    let pages: Vec<(u32, Vec<u8>)> = (0..sent.page_count())
+        .filter_map(|page| sent.page(page).map(|bits| (page, bits)))
+        .collect();
+    assert_eq!(
+        pages.iter().map(|(page, _)| *page).collect::<Vec<_>>(),
+        [0, 3]
+    );
+    assert!(
+        pages
+            .iter()
+            .all(|(_, bits)| bits.len() <= ChunkBitmap::PAGE_BYTES)
+    );
+    let mut received = ChunkBitmap::new(count);
+    for (page, bits) in &pages {
+        received.merge_page(*page, bits).unwrap();
+        received.merge_page(*page, bits).unwrap();
+    }
+    assert_eq!(received, sent);
+    assert!(received.merge_page(4, &pages[0].1).is_err());
+    assert!(received.merge_page(0, &[0; 8]).is_err());
+}

@@ -41,6 +41,12 @@ impl LaneIdAllocator {
         Ok(lane)
     }
 
+    pub(crate) fn release_unused(&mut self, lane: LaneId) {
+        if self.issued.remove(&lane) {
+            self.next = Some(self.next.map_or(lane, |next| next.min(lane)));
+        }
+    }
+
     /// Records an identifier the peer chose, refusing one this session has seen before.
     pub fn adopt(&mut self, lane: LaneId) -> Result<(), MultipathError> {
         if !self.issued.insert(lane) {
