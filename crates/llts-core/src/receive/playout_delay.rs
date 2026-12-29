@@ -55,18 +55,17 @@ impl AdaptivePlayoutDelay {
         self.samples = self.samples.saturating_add(1);
 
         if self.samples >= DECAY_AFTER {
+            self.samples = 0;
             for count in &mut self.buckets {
                 *count /= 2;
+                self.samples += u32::from(*count);
             }
-            self.samples /= 2;
         }
         self.target = self.percentile().min(self.ceiling);
     }
 
     fn percentile(&self) -> Duration {
-        let threshold = u32::from(u16::try_from(self.samples).unwrap_or(u16::MAX))
-            .saturating_mul(TARGET_PERCENTILE)
-            / 100;
+        let threshold = (self.samples * TARGET_PERCENTILE).div_ceil(100);
         let mut cumulative = 0u32;
         for (index, count) in self.buckets.iter().enumerate() {
             cumulative = cumulative.saturating_add(u32::from(*count));

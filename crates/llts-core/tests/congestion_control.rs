@@ -244,3 +244,28 @@ fn a_steady_arrival_cadence_needs_almost_no_playout_delay() {
         delay.target()
     );
 }
+
+#[test]
+fn the_playout_target_covers_the_first_arrival_and_respects_a_new_ceiling() {
+    use llts_core::receive::AdaptivePlayoutDelay;
+
+    let mut delay = AdaptivePlayoutDelay::new(Duration::from_millis(10));
+    delay.observe(Duration::from_micros(6_350));
+    assert_eq!(delay.target(), Duration::from_micros(6_500));
+    delay.set_ceiling(Duration::from_millis(5));
+    assert_eq!(delay.target(), Duration::from_millis(5));
+}
+
+#[test]
+fn playout_decay_keeps_the_target_in_an_occupied_bucket() {
+    use llts_core::receive::AdaptivePlayoutDelay;
+
+    let mut delay = AdaptivePlayoutDelay::new(Duration::from_millis(10));
+    for _ in 0..504 {
+        delay.observe(Duration::from_micros(100));
+    }
+    for deviation in 1..=8 {
+        delay.observe(Duration::from_millis(deviation));
+    }
+    assert_eq!(delay.target(), Duration::from_micros(250));
+}
