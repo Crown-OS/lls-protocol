@@ -42,7 +42,7 @@ impl AdaptivePlayoutDelay {
     /// Narrows or widens the clamp when the frame rate changes.
     pub fn set_ceiling(&mut self, ceiling: Duration) {
         self.ceiling = ceiling;
-        self.target = self.target.min(ceiling);
+        self.target = self.percentile().min(ceiling);
     }
 
     /// Records how far one frame's arrival strayed from the cadence it should have kept.
@@ -65,6 +65,9 @@ impl AdaptivePlayoutDelay {
     }
 
     fn percentile(&self) -> Duration {
+        if self.samples == 0 {
+            return Duration::ZERO;
+        }
         let threshold = (self.samples * TARGET_PERCENTILE).div_ceil(100);
         let mut cumulative = 0u32;
         for (index, count) in self.buckets.iter().enumerate() {

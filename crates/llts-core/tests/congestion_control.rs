@@ -257,6 +257,22 @@ fn the_playout_target_covers_the_first_arrival_and_respects_a_new_ceiling() {
 }
 
 #[test]
+fn widening_the_playout_ceiling_restores_the_observed_delay() {
+    use llts_core::receive::AdaptivePlayoutDelay;
+
+    let mut delay = AdaptivePlayoutDelay::new(Duration::from_millis(5));
+    delay.set_ceiling(Duration::from_millis(10));
+    assert_eq!(delay.target(), Duration::ZERO);
+    delay.observe(Duration::from_micros(6_350));
+    delay.set_ceiling(Duration::ZERO);
+    assert_eq!(delay.target(), Duration::ZERO);
+    delay.set_ceiling(Duration::from_millis(5));
+    assert_eq!(delay.target(), Duration::from_millis(5));
+    delay.set_ceiling(Duration::from_millis(10));
+    assert_eq!(delay.target(), Duration::from_micros(6_500));
+}
+
+#[test]
 fn playout_decay_keeps_the_target_in_an_occupied_bucket() {
     use llts_core::receive::AdaptivePlayoutDelay;
 
