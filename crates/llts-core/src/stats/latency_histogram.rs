@@ -55,11 +55,12 @@ impl LatencyHistogram {
         self.worst = self.worst.max(latency);
 
         if self.samples >= DECAY_AFTER {
+            self.overflow /= 2;
+            self.samples = u32::from(self.overflow);
             for count in &mut self.buckets {
                 *count /= 2;
+                self.samples += u32::from(*count);
             }
-            self.overflow /= 2;
-            self.samples /= 2;
         }
     }
 
@@ -68,7 +69,7 @@ impl LatencyHistogram {
         if self.samples == 0 {
             return Duration::ZERO;
         }
-        let threshold = self.samples.saturating_mul(percentile.min(100)) / 100;
+        let threshold = (self.samples * percentile.min(100)).div_ceil(100).max(1);
         let mut cumulative = 0u32;
         for (index, count) in self.buckets.iter().enumerate() {
             cumulative = cumulative.saturating_add(u32::from(*count));
